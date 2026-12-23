@@ -75,7 +75,10 @@ sper stops a run when it cannot complete it, for example when:
   has kept 50,000,000 of them: see [Limits](#limits);
 - it cannot read its input, for example because the file does not exist or
   is a directory;
-- it cannot create or write its temporary file;
+- it cannot create or write one of its temporary files;
+- it cannot start one of its threads;
+- one of its threads panics, which only a fault in a library that sper
+  uses could make it do;
 - it cannot write the report of a rejected transaction to standard error;
 - it cannot write to standard output.
 
@@ -92,12 +95,15 @@ check the exit status before it uses the output.
 
 ## Limits
 
-So that a dispute can name any earlier withdrawal, and a repeated
-transaction ID is always caught, sper keeps every deposit and withdrawal,
-applied or rejected, until the run ends. It keeps them in a `redb`
-database, in an anonymous temporary file in the system's temporary directory
-(`TMPDIR` on Unix), which the operating system deletes when the run ends,
-even if sper is killed. What a run keeps thus grows with its input, within
+So that a dispute can name any earlier withdrawal of its client, sper keeps
+every applied withdrawal until the run ends; and so that a repeated
+transaction ID is always caught, it keeps the transaction ID of every
+deposit and withdrawal, applied or rejected. It keeps the withdrawals in
+`redb` databases, one for each of its 32 shards (see below), each in an
+anonymous temporary file in the system's temporary directory (`TMPDIR` on
+Unix), which the operating system deletes when the run ends, even if sper
+is killed. It keeps the transaction IDs in memory, in a compressed set of
+the `roaring` crate. What a run keeps thus grows with its input, within
 these limits:
 
 - **Transactions kept:** a run keeps the transaction IDs of at most
@@ -105,43 +111,43 @@ these limits:
   withdrawal with a new transaction ID after that stops the run, with its
   line number, even one that would be rejected; one that repeats an ID is
   rejected as before, and disputes, resolves and chargebacks are processed
-  as before, as they add nothing that sper keeps. An input with more can be
-  split into smaller ones, as described below.
-- **Disk:** the temporary file takes at most 1 MiB, for the database's own
-  structures, plus 128 bytes for each transaction ID kept: up to about
-  6.4 GB at the limit above, and 3.2 GB for 25,000,000 deposits. Where the
-  temporary directory is held in memory, as `/tmp` often is, a large input
-  needs `TMPDIR` to name a directory on a disk.
+  as before, as they add no transaction ID.
+- **Disk:** the temporary files take at most 2.5 MiB in all, for the
+  databases' own structures, plus 128 bytes for each transaction ID kept,
+  though only the withdrawals are written there: up to about 6.4 GB at the
+  limit above, and 1.6 GB for the 25,000,000 rows of the rate below. Where
+  the temporary directory is held in memory, as `/tmp` often is, a large
+  input needs `TMPDIR` to name a directory on a disk.
 - **Memory:** a run is designed to keep its peak resident memory within
-  512 MiB, the database's cache of 256 MiB included, whatever its input:
-  a line is read no further than its 1,025th byte, and the transactions
-  are kept on disk. The tests check it on an input of 75,000,000 rows that
-  reaches the limit above, half of its transactions withdrawals under
-  dispute at the end, with an account for each of the 65,536 client IDs:
-  its peak was 315 MiB on the reference machine.
-- **Rate:** a run is designed to process 25,000,000 deposits at more than
+  512 MiB, whatever its input: the databases' caches take at most 8 MiB
+  each, 256 MiB in all; the set of transaction IDs takes from 2 to 4 bytes
+  for each, about 131 MiB at the limit above; a line is read no further
+  than its 1,025th byte; and the withdrawals are kept on disk. The tests
+  check it on an input of 75,000,000 rows that reaches the limit above,
+  half of its transactions withdrawals under dispute at the end, with an
+  account for each of the 65,536 client IDs.
+- **Rate:** a run is designed to process 25,000,000 rows at more than
   80,000 rows a second on the reference machine: an Intel Core i7-4770HQ
   at 2.2 GHz, with 16 GB of memory, running Debian 13, with `TMPDIR` on its
-  SSD. The rate falls as the database outgrows its cache, and with the
-  disputes, resolves and chargebacks, which each change a kept withdrawal:
-  the tests' input of 75,000,000 rows, a third of them disputes, ran there
-  at about 25,000 rows a second.
+  SSD. The rows come in groups of four, for the clients 1 to 1,000 in turn:
+  a deposit of 2.0, a withdrawal of 1.0, and a dispute and a resolve of
+  that withdrawal. On the reference machine, a run of these rows took
+  85.0 s: 294,177 rows a second.
 
-sper processes the rows of an input one at a time, in order, on one
-thread. To process several inputs at the same time, run one sper for each:
-each run has its own accounts and its own temporary file, and needs the
-memory and disk space above. Give all the rows of a client to the same
-input, and each transaction ID to one input only: a run checks the
-transaction IDs of its own input, so an ID repeated in another input goes
-unseen, and a client whose rows are split between inputs gets an account
-from each run, neither of them right. The outputs of the runs together then
-hold the accounts of all the clients, and their reports the rejected
-transactions, with each input's own line numbers.
+sper reads the rows on one thread, and processes them on 32 more, one for
+each shard. A hash of the client ID chooses the client's shard, so all the
+rows of a client go to the same one, whose thread processes them in input
+order, with the accounts of its clients and its own database. The thread
+that reads decides, in input order, whether the transaction ID of each
+deposit and withdrawal is new, and takes back the outcome of each row in
+input order: each row gets the outcome that processing the rows one at a
+time, in input order, would give it, and the rejected transactions are
+reported in input order.
 
 ## Testing
 
-`cargo test` runs the unit tests and the system tests, apart from those that
-need the release build: see [Tests on large inputs](#tests-on-large-inputs).
+`cargo test` runs the unit tests and the system tests, apart from the tests
+on large inputs: see [Tests on large inputs](#tests-on-large-inputs).
 
 ```sh
 cargo test
@@ -157,10 +163,12 @@ functions with values held in memory:
 | `args` | One argument names the input: a dash for standard input, anything else a path, even one that is not valid Unicode. No argument, or more than one, is refused. |
 | `input` | The header row is checked, with whitespace and double quotes allowed around its names. Lines end at a line feed, with or without a carriage return before it, and are numbered from 1. A header or a row of 1,024 bytes is read whole, whatever ends it, and one of 1,025 is too long; a line that never ends is read no further than its 1,025th byte. Fields are split at commas, with double quotes read as CSV allows. Each condition that makes a row malformed is found, and of several, the first is reported. IDs and amounts are read exactly or refused. A failed read is reported. |
 | `account` | The effects of each transaction on an account, with amounts of 0 to 4 decimal places. Sums and differences at the limits on an amount and on a total are exact. |
-| `history` | The store keeps the deposits and withdrawals, gives them back, and marks a withdrawal under dispute, across its commits. It refuses a corrupt record, and reports a store that cannot be created and a write that fails. |
-| `engine` | Each rule applies its transaction, and rejects it for each of its conditions, the first of several deciding. Amounts up to the limit are applied, and above it rejected; a total may reach its limit, but no deposit or dispute may take it above. An engine at its capacity stops at a new transaction ID, and decides every other transaction as before. A failure of the store is returned, not hidden. |
+| `ids` | A transaction ID is new the first time only, whether the IDs near it are few or many. Once the set holds as many IDs as its capacity, a new ID is past the capacity, and a repeated one is still not new; a repeated ID does not count toward the capacity. |
+| `history` | The store keeps the withdrawals, gives them back, and marks one under dispute or not, across its commits. It refuses a second record under a transaction ID, a flag for a missing one, and a corrupt record, changing nothing; it reports a store that cannot be created and a write that fails. A store can move to another thread. |
+| `engine` | Each rule applies its transaction, and rejects it for each of its conditions, the first of several deciding. Only the applied withdrawals are kept, and a dispute, resolve or chargeback of another client's withdrawal references none. Amounts up to the limit are applied, and above it rejected; a total may reach its limit, but no deposit or dispute may take it above. A failure of the store is returned, not hidden. |
+| `shards` | Each client ID has a shard, and the client IDs spread evenly over the shards. The outcomes of the rows of a hundred clients, handed to five shards, come back in input order, as one engine processing the rows one at a time gives them. A store that fails at a row fails that row, after the rows before it, and its worker processes no row after it. After a stop, the workers end and give back their engines; a row whose worker is gone is lost. |
 | `output` | The header row alone when there is no account, one record per account, and a write that fails. |
-| crate root | Whole runs, with the arguments, input, output and history in memory, and a capacity of two transaction IDs: the accounts and the reports written; each reason that stops a run, which then writes no account; a history, a standard error or a standard output that fails. |
+| crate root | Whole runs, with the arguments, input, output and history stores in memory, one shard and three, and a capacity of two transaction IDs: the accounts and the reports written; each reason that stops a run, which then writes no account; a history store that cannot be created or that fails, and a standard error or a standard output that fails. On 50,000 rows of a hundred clients drawn at random, which each condition that an input can meet rejects some of, one shard, five and 32 give the same accounts, the same reports in the same order, and the same stop, also with a malformed row, and with a capacity of 20,000 transaction IDs. |
 
 ### System tests
 
@@ -171,10 +179,10 @@ its exit status:
 | File | What its tests show |
 |---|---|
 | `tests/input.rs` | The file that the argument names is read, rather than standard input; standard input gives the same accounts as a file with the same bytes; a file named `-` is read through its path. No argument, more than one, a missing or wrong header, a first line of more than 1,024 bytes, or a malformed row stops the run, with its reason; well-formed variations of the format, and lines of 1,024 bytes, do not. A line of 1 GiB stops the run with little memory. |
-| `tests/transactions.rs` | Rows are processed in input order. Each rule is applied, and rejected in each case. Each rejection is reported with its line number, type, client ID, transaction ID and reason. A run stops at the first new transaction ID past 50,000,000. Two runs at the same time on inputs split by client give together the accounts and the reports of one run on all their rows. |
-| `tests/output.rs` | The output has the header row and one record per account. A missing input file, a history that cannot grow, and a standard output or standard error that cannot be written, stop the run, which then writes no account. |
-| `tests/history.rs` | A deposit and a withdrawal stay known after a million rows that follow them. A temporary directory that does not exist stops the run. At the capacity of a run, memory and disk stay within their limits. No temporary file outlives a run. |
-| `tests/limits.rs` | The rate of a run on 25,000,000 deposits, and the disk space of the history on smaller inputs. |
+| `tests/transactions.rs` | Rows are processed in input order. Each rule is applied, and rejected in each case. Each rejection is reported with its line number, type, client ID, transaction ID and reason. |
+| `tests/output.rs` | The output has the header row and one record per account. A missing input file, and a standard output or standard error that cannot be written, stop the run, which then writes no account. A limit of 1 MiB on the size of each file that the engine writes leaves room for the history stores. |
+| `tests/history.rs` | A deposit and a withdrawal stay known after a million withdrawals that follow them. A temporary directory that does not exist stops the run. |
+| `tests/stress.rs` | The tests on large inputs: see below. |
 
 The tests that read `/proc`, write to `/dev/full`, or limit the size of the
 files that the engine writes, run on Linux only.
@@ -193,46 +201,53 @@ files that the engine writes, run on Linux only.
 
 `.gitattributes` keeps git from changing their line breaks, so each file
 keeps its bytes in every clone. The other tests write their input
-themselves, from functions of `tests/common/mod.rs` and
-`tests/transactions.rs`, with no script and no file kept in the repository.
-The large inputs are generated while the engine reads them: deposits of 1.0
-for the clients 1 to 1,000 in turn, with distinct transaction IDs in a
-scrambled order; and, to reach the capacity of a run, groups of a deposit
+themselves, with no script and no file kept in the repository. The large
+inputs come from functions of `tests/common/mod.rs`, and are generated
+while the engine reads them: groups of a deposit of 2.0, a withdrawal of
+1.0, and a dispute and a resolve of that withdrawal, for the clients 1 to
+1,000 in turn; deposits of 1.0 for the same clients, to reach the capacity
+of a run; and, to reach the limits on memory and disk, groups of a deposit
 of 2.0, a withdrawal of 1.0 and a dispute of that withdrawal, for the client
-IDs 0 to 65,535 in turn. The inputs of the runs on split inputs are drawn
-into a temporary directory with a generator of pseudo-random numbers of the
-tests' own and a fixed seed, so that every run of the test draws the same.
+IDs 0 to 65,535 in turn. Their deposits and withdrawals have distinct
+transaction IDs, in a scrambled order. The rows of the crate root's test of
+the number of shards are drawn in memory with a generator of pseudo-random
+numbers of the tests' own and a fixed seed, so that every run of the test
+draws the same.
 
 ### Tests on large inputs
 
-Some tests run the engine on millions of rows: on the reference machine, the
-longest takes about 50 minutes, and all of them together about 70. They need
-the release build, are marked as ignored so that `cargo test` skips them,
-and fail at once on a debug build. They run on Linux, one at a time, with
-`TMPDIR` naming a directory on a disk with at least 8 GiB free, rather than
-a `/tmp` held in memory:
+The tests of `tests/stress.rs` run the engine on millions of rows, and take
+minutes. They need the release build, and fail at once on a debug build.
+Cargo builds them only with the feature `stress`, which changes nothing in
+the engine, so `cargo test` neither builds nor runs them. They run on
+Linux, one at a time, with `TMPDIR` naming a directory on a disk with at
+least 8 GiB free, rather than a `/tmp` held in memory:
 
 ```sh
-TMPDIR=/a/directory/on/a/disk cargo test --release -- --ignored --nocapture --test-threads=1
+TMPDIR=/a/directory/on/a/disk cargo test --release --features stress --test stress -- --nocapture --test-threads=1
 ```
 
 | Test | What it shows |
 |---|---|
-| `memory_and_disk_stay_within_their_limits_at_the_capacity` | On 75,000,000 rows that reach the capacity of a run, with the size of the files that the engine writes limited to 1 MiB plus 128 bytes for each transaction ID, the run completes, with the right accounts, and its peak resident memory, read in `/proc`, stays within 512 MiB. |
-| `no_history_file_outlives_the_run` | The temporary file has no name in the temporary directory while the engine runs, and nothing is left there after a run, even one that is killed. |
-| `a_history_that_cannot_grow_stops_the_run_part_way` | With the size of the files that the engine writes limited to 64 MiB, the run stops, with the reason, when the temporary file reaches it. |
 | `a_new_transaction_id_past_the_capacity_stops_the_run` | 50,000,006 rows: the run stops at the first new transaction ID past 50,000,000, with its line number, and reports the rows before it that add no ID. |
-| `separate_runs_on_inputs_split_by_client_give_the_same_results` | 1,000,000 rows of 100 clients, in which each condition that an input can meet rejects some rows, and the two halves of them, by client: the two runs on the halves give together what one run on all of them gives. |
-| `twenty_five_million_deposits_run_at_more_than_80_000_rows_a_second` | 25,000,000 deposits run in less than 312.5 s, while the input's generator alone takes less than a tenth of that. |
-| `the_history_file_stays_within_its_disk_allowance` | Runs of 1,000, 100,000 and 5,000,000 deposits complete with the size of the files that the engine writes limited to 1 MiB plus 128 bytes for each transaction ID. |
+| `memory_and_disk_stay_within_their_limits_at_the_volume_limit` | On 75,000,000 rows that reach the capacity of a run, the run completes, with the right accounts; its peak resident memory, read in `/proc`, stays within 512 MiB, and the files of its history stores within 2.5 MiB plus 128 bytes for each transaction ID. |
+| `the_files_of_the_stores_stay_within_their_disk_allowance` | Runs of 1,000, 100,000 and 2,500,000 groups of four rows complete, with the right accounts, and the files of their history stores stay within 2.5 MiB plus 128 bytes for each transaction ID. |
+| `no_history_file_outlives_the_run` | The 32 history stores are files with no name in the temporary directory, which grow while the engine runs, and nothing is left there after a run, even one that is killed. |
+| `twenty_five_million_rows_run_at_more_than_80_000_rows_a_second` | 25,000,000 rows in groups of four run in less than 312.5 s, while the input's generator alone takes less than a tenth of that. |
+| `a_history_that_cannot_grow_stops_the_run_part_way` | With the size of each file that the engine writes limited to 1 MiB, the run stops, with the reason, when a history store reaches it. |
 
-The size limits are set with the shell's `ulimit`, with the signal that a
-write past them sends ignored, so that the write fails instead. The rate
-test passes only on a machine as fast as the reference machine (see
-[Limits](#limits)), with no other work running. `--nocapture` shows the
-measurements that the tests print: the peak resident memory and the times.
-`--test-threads=1` runs the tests one at a time, so that neither their
-measurements nor their temporary files disturb each other.
+The tests of the disk space read the total size of the history stores'
+files through the links of `/proc/PID/fd`, every 10 ms; once they have
+written their rows, they keep the engine's standard input open until that
+total has not changed for a second, so that they read it after the engine
+has processed every row. The size limit is set with the shell's `ulimit`,
+with the signal that a write past it sends ignored, so that the write
+fails instead. The rate test passes only on a machine as fast as the
+reference machine (see [Limits](#limits)), with no other work running: the
+tests cannot check either, nor the free space of `TMPDIR`. `--nocapture`
+shows the measurements that the tests print: the peaks of memory and disk,
+and the times. `--test-threads=1` runs the tests one at a time, so that
+neither their measurements nor their temporary files disturb each other.
 
 ## Development
 

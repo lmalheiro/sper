@@ -351,6 +351,7 @@ fn a_blank_last_line_is_malformed_but_a_final_line_break_is_not() {
 /// A run that needs Linux, whose `/proc` shows the engine's memory.
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::env;
     use std::thread;
     use std::time::Duration;
 
@@ -365,7 +366,7 @@ mod linux {
     /// it.
     #[test]
     fn a_line_of_a_gibibyte_stops_the_run_and_takes_little_memory() {
-        let running = spawn(engine().arg("-"), |pipe| {
+        let running = spawn(engine().arg("-"), |pipe, _| {
             writeln!(pipe, "{INPUT_HEADER}\ndeposit, 1, 1, 10.0")?;
             let kibibyte = [b'a'; 1024];
             pipe.write_all(&kibibyte)?;
@@ -377,10 +378,11 @@ mod linux {
             Ok(())
         })
         .unwrap();
-        let (ran, peak) = running.watch().unwrap();
+        let (ran, peaks) = running.watch(&env::temp_dir()).unwrap();
         assert_stopped(&ran, &format!("line 3 is malformed: {TOO_LONG}\n"));
-        let peak = peak.unwrap();
+        let peak = peaks.resident;
         println!("a line of 1 GiB: peak resident set {} KiB", peak / 1024);
+        assert!(peak > 0, "no peak resident set read");
         assert!(peak < 128 * 1024 * 1024, "peak resident set {peak} bytes");
     }
 }

@@ -1,13 +1,13 @@
-//! Deciding and applying transactions.
+//! Deciding and applying the transactions of a shard.
 //!
-//! [`Engine`] owns the accounts of the clients and the transaction history.
-//! For each transaction, it takes the client's account, and the withdrawal
-//! that the transaction references, if any; checks the conditions that
-//! reject a transaction, in a fixed order; and either applies the
-//! transaction, or gives the first condition that it meets, as a
-//! [`Rejection`]. A deposit or a withdrawal with a new transaction ID that
-//! the engine has no room to keep gives instead [`Outcome::PastCapacity`],
-//! at which the run stops.
+//! [`Engine`] owns the accounts of a shard's clients and the history store of
+//! their applied withdrawals. For each transaction, it takes the client's
+//! account, and the withdrawal that the transaction references, if any;
+//! checks the conditions that reject a transaction, in a fixed order; and
+//! either applies the transaction, or gives the first condition that it
+//! meets, as a [`Rejection`]. Whether the transaction ID of a deposit or a
+//! withdrawal is new is decided before the row reaches the engine, which is
+//! told it.
 //!
 //! The limits on an amount and on the total of an account keep every amount
 //! of an account exact: the engine checks them before it computes the
@@ -19,12 +19,8 @@ use std::fmt;
 use rust_decimal::Decimal;
 
 use crate::account::Account;
-use crate::history::{HistoryError, HistoryStore, Kind, Record, Status};
+use crate::history::{HistoryError, HistoryStore, Withdrawal};
 use crate::input::{InputRecord, TransactionType};
-
-/// The number of distinct transaction IDs of deposits and withdrawals that
-/// the engine of a run keeps: 50,000,000.
-pub const CAPACITY: u64 = 50_000_000;
 
 /// The largest amount of a deposit or a withdrawal: 10,000,000,000,000.
 const AMOUNT_LIMIT: Decimal = whole(10_u128.pow(13));
@@ -60,13 +56,9 @@ const fn whole(value: u128) -> Decimal {
 pub enum Outcome {
     /// The transaction was applied.
     Applied,
-    /// The transaction was rejected, for the condition given, and changed no
-    /// account.
+    /// The transaction was rejected, for the condition given, and changed
+    /// nothing.
     Rejected(Rejection),
-    /// The transaction is a deposit or a withdrawal with a new transaction
-    /// ID, and the engine already keeps as many as its capacity: the run
-    /// stops at it. No condition was checked, and nothing changed.
-    PastCapacity,
 }
 
 /// A condition that rejects a transaction, in the order in which the
@@ -81,7 +73,7 @@ pub enum Rejection {
     /// [`AMOUNT_LIMIT`].
     AmountLimit,
     /// A deposit or withdrawal has the transaction ID of an earlier deposit
-    /// or withdrawal, applied or rejected.
+    /// or withdrawal, of any client, applied or rejected.
     IdNotNew,
     /// The available amount is less than the amount of a withdrawal.
     InsufficientFunds,
@@ -94,9 +86,8 @@ pub enum Rejection {
     /// dispute.
     NotUnderDispute,
     /// A deposit, or a dispute, would take the total of the account above
-    /// [`TOTAL_LIMIT`]. No input reaches it: a run keeps at most
-    /// [`CAPACITY`] deposits, of at most [`AMOUNT_LIMIT`] each, far less in
-    /// all.
+    /// [`TOTAL_LIMIT`]. No input reaches it: a run takes at most 50,000,000
+    /// deposits, of at most [`AMOUNT_LIMIT`] each, far less in all.
     TotalLimit,
 }
 
@@ -148,74 +139,97 @@ impl Reference {
     }
 }
 
-/// What the conditions of a deposit or a withdrawal decide, before the
-/// history tells whether its transaction ID is new.
+/// What an applied transaction changes in the history store, beside its
+/// client's account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Pending {
-    /// A condition checked before the transaction ID rejects it, whatever
-    /// the ID.
-    Rejected(Rejection),
-    /// A condition checked after the transaction ID holds: it rejects the
-    /// transaction if its transaction ID is new, and the ID does otherwise.
-    RejectedIfNew(Rejection),
-    /// The transaction is applied if its transaction ID is new: its amount,
-    /// and the account that it leaves.
-    Applied(Decimal, Account),
+enum StoreChange {
+    /// Nothing: the transaction is a deposit.
+    Nothing,
+    /// The withdrawal to insert under the transaction ID.
+    Insert(Withdrawal),
+    /// The value to give the under-dispute flag of the referenced
+    /// withdrawal: set by a dispute, cleared by a resolve or a chargeback.
+    Flag(bool),
 }
 
-/// Checks the conditions of a deposit or a withdrawal, as `kind` says, in
-/// order, but for its transaction ID, which the history tells.
-///
-/// The limit on the amount is checked before the account is computed, and so
-/// is the limit on the total of a deposit, so that every sum is exact.
-fn decide_new(record: &InputRecord, account: &Account, kind: Kind) -> Pending {
+/// An applied transaction: the account that it leaves, and its change to the
+/// history store.
+type Applied = (Account, StoreChange);
+
+/// Checks the conditions that come first for a deposit and a withdrawal, in
+/// order: the lock, the amount, the limit on the amount, and whether the
+/// transaction ID is new. Gives the amount, if none of them is met.
+fn check_new(record: &InputRecord, account: &Account, new_id: bool) -> Result<Decimal, Rejection> {
     if account.is_locked() {
-        return Pending::Rejected(Rejection::Locked);
+        return Err(Rejection::Locked);
     }
     let Some(amount) = record.amount else {
-        return Pending::Rejected(Rejection::NoAmount);
+        return Err(Rejection::NoAmount);
     };
     if amount > AMOUNT_LIMIT {
-        return Pending::Rejected(Rejection::AmountLimit);
+        return Err(Rejection::AmountLimit);
     }
-    match kind {
-        Kind::Deposit if account.total().saturating_add(amount) > TOTAL_LIMIT => {
-            Pending::RejectedIfNew(Rejection::TotalLimit)
-        }
-        Kind::Deposit => Pending::Applied(amount, account.deposit(amount)),
-        Kind::Withdrawal if account.available() < amount => {
-            Pending::RejectedIfNew(Rejection::InsufficientFunds)
-        }
-        Kind::Withdrawal => Pending::Applied(amount, account.withdraw(amount)),
+    if !new_id {
+        return Err(Rejection::IdNotNew);
     }
+    Ok(amount)
 }
 
-/// The engine: the account of each client that has one, and the
-/// transaction history.
+/// Checks the conditions of a deposit, in order, and gives the account that
+/// it leaves, or the first condition that rejects it.
+///
+/// The limit on the total is checked before the account is computed, so that
+/// every sum is exact.
+fn decide_deposit(
+    record: &InputRecord,
+    account: &Account,
+    new_id: bool,
+) -> Result<Applied, Rejection> {
+    let amount = check_new(record, account, new_id)?;
+    if account.total().saturating_add(amount) > TOTAL_LIMIT {
+        return Err(Rejection::TotalLimit);
+    }
+    Ok((account.deposit(amount), StoreChange::Nothing))
+}
+
+/// Checks the conditions of a withdrawal, in order, and gives the account
+/// that it leaves and the withdrawal to keep, or the first condition that
+/// rejects it.
+fn decide_withdrawal(
+    record: &InputRecord,
+    account: &Account,
+    new_id: bool,
+) -> Result<Applied, Rejection> {
+    let amount = check_new(record, account, new_id)?;
+    if account.available() < amount {
+        return Err(Rejection::InsufficientFunds);
+    }
+    let withdrawal = Withdrawal {
+        client: record.client,
+        amount,
+        under_dispute: false,
+    };
+    Ok((account.withdraw(amount), StoreChange::Insert(withdrawal)))
+}
+
+/// The engine of a shard: the account of each of its clients that has one,
+/// and the history store of their applied withdrawals.
 #[derive(Debug)]
 pub struct Engine {
     /// The accounts, by client ID. A client's account enters the map with
     /// the first of the client's transactions that is applied.
     accounts: HashMap<u16, Account>,
-    /// The transaction history.
+    /// The history store.
     history: HistoryStore,
-    /// The most records that the history is to hold: one for each distinct
-    /// transaction ID of a deposit or withdrawal.
-    capacity: u64,
-    /// The number of records that the engine has inserted into the history,
-    /// which never exceeds `capacity`.
-    kept: u64,
 }
 
 impl Engine {
-    /// An engine with no account yet, which keeps its transaction history in
-    /// `history`, and up to `capacity` records there.
-    pub fn new(history: HistoryStore, capacity: u64) -> Engine {
+    /// An engine with no account yet, which keeps the applied withdrawals of
+    /// its clients in `history`.
+    pub fn new(history: HistoryStore) -> Engine {
         Engine {
             accounts: HashMap::new(),
             history,
-            capacity,
-            kept: 0,
         }
     }
 
@@ -223,26 +237,32 @@ impl Engine {
     /// gives its outcome; or returns the error of the history store, if the
     /// store fails.
     ///
-    /// The conditions are checked in the order of the variants of
+    /// `new_id` tells whether the transaction ID of a deposit or a withdrawal
+    /// is new; for a dispute, resolve or chargeback, it plays no part. The
+    /// conditions are checked in the order of the variants of
     /// [`Rejection`], each where it applies to the transaction's type, and
-    /// the first one met rejects the transaction. A deposit or a withdrawal
-    /// with a new transaction ID, once the history holds `capacity` records,
-    /// gives [`Outcome::PastCapacity`] before any condition is checked.
-    pub fn process(&mut self, record: &InputRecord) -> Result<Outcome, HistoryError> {
+    /// the first one met rejects the transaction. An applied withdrawal is
+    /// inserted into the store, not under dispute; an applied dispute sets
+    /// the under-dispute flag of the withdrawal that it references, and an
+    /// applied resolve or chargeback clears it; a deposit changes no store.
+    /// A rejected transaction changes nothing.
+    pub fn process(&mut self, record: &InputRecord, new_id: bool) -> Result<Outcome, HistoryError> {
         let account = self
             .accounts
             .get(&record.client)
             .copied()
             .unwrap_or_else(|| Account::new(record.client));
-        match record.kind {
-            TransactionType::Deposit => self.process_new(record, account, Kind::Deposit),
-            TransactionType::Withdrawal => self.process_new(record, account, Kind::Withdrawal),
-            TransactionType::Dispute => self.process_reference(record, account, Reference::Dispute),
-            TransactionType::Resolve => self.process_reference(record, account, Reference::Resolve),
-            TransactionType::Chargeback => {
-                self.process_reference(record, account, Reference::Chargeback)
-            }
+        let (after, change) = match self.decide(record, &account, new_id)? {
+            Ok(applied) => applied,
+            Err(rejection) => return Ok(Outcome::Rejected(rejection)),
+        };
+        match change {
+            StoreChange::Nothing => {}
+            StoreChange::Insert(withdrawal) => self.history.insert(record.tx, withdrawal)?,
+            StoreChange::Flag(yes) => self.history.set_under_dispute(record.tx, yes)?,
         }
+        self.accounts.insert(record.client, after);
+        Ok(Outcome::Applied)
     }
 
     /// Closes the history store, and gives the accounts, in the map's order,
@@ -252,121 +272,77 @@ impl Engine {
         Ok(self.accounts.into_values().collect())
     }
 
-    /// Decides and applies a deposit or a withdrawal, as `kind` says.
-    ///
-    /// Its transaction ID is new if the history holds no record under it.
-    /// While the history holds fewer records than the capacity, the engine
-    /// finds out by inserting a record under the ID, which the history does
-    /// only if the ID is new, keeping a record already there: the applied
-    /// record, with the transaction's amount, if no other condition rejects
-    /// the transaction, and otherwise a rejected record, with the amount
-    /// zero. A rejected deposit or withdrawal thus takes its transaction ID
-    /// as an applied one does. Once the history holds as many records as the
-    /// capacity, the engine first looks the ID up, and gives
-    /// [`Outcome::PastCapacity`] for a new one, inserting nothing.
-    fn process_new(
-        &mut self,
+    /// Checks the conditions of a transaction, in order, and gives what it
+    /// changes if it is applied, or the first condition that rejects it; or
+    /// the error of the history store.
+    fn decide(
+        &self,
         record: &InputRecord,
-        account: Account,
-        kind: Kind,
-    ) -> Result<Outcome, HistoryError> {
-        if self.kept >= self.capacity && self.history.lookup(record.tx)?.is_none() {
-            return Ok(Outcome::PastCapacity);
-        }
-        let pending = decide_new(record, &account, kind);
-        let (amount, status) = match pending {
-            Pending::Applied(amount, _) => (amount, Status::Applied),
-            Pending::Rejected(_) | Pending::RejectedIfNew(_) => (Decimal::ZERO, Status::Rejected),
-        };
-        let kept = Record {
-            client: record.client,
-            amount,
-            kind,
-            status,
-        };
-        let id_is_new = self.history.insert(record.tx, kept)?;
-        if id_is_new {
-            // Below the capacity, as a new ID at the capacity returned above.
-            self.kept += 1;
-        }
-        Ok(match (pending, id_is_new) {
-            (Pending::Rejected(rejection), _) => Outcome::Rejected(rejection),
-            (Pending::RejectedIfNew(_) | Pending::Applied(..), false) => {
-                Outcome::Rejected(Rejection::IdNotNew)
+        account: &Account,
+        new_id: bool,
+    ) -> Result<Result<Applied, Rejection>, HistoryError> {
+        Ok(match record.kind {
+            TransactionType::Deposit => decide_deposit(record, account, new_id),
+            TransactionType::Withdrawal => decide_withdrawal(record, account, new_id),
+            TransactionType::Dispute => {
+                self.decide_reference(record, account, Reference::Dispute)?
             }
-            (Pending::RejectedIfNew(rejection), true) => Outcome::Rejected(rejection),
-            (Pending::Applied(_, after), true) => {
-                self.accounts.insert(record.client, after);
-                Outcome::Applied
+            TransactionType::Resolve => {
+                self.decide_reference(record, account, Reference::Resolve)?
+            }
+            TransactionType::Chargeback => {
+                self.decide_reference(record, account, Reference::Chargeback)?
             }
         })
     }
 
-    /// Decides and applies a dispute, a resolve or a chargeback, as
-    /// `reference` says.
-    ///
-    /// An applied dispute sets the under-dispute flag of the withdrawal that
-    /// it references; an applied resolve or chargeback clears it. A rejected
-    /// one changes nothing.
-    fn process_reference(
-        &mut self,
-        record: &InputRecord,
-        account: Account,
-        reference: Reference,
-    ) -> Result<Outcome, HistoryError> {
-        match self.decide_reference(record, &account, reference)? {
-            Ok(after) => {
-                self.history
-                    .set_under_dispute(record.tx, reference == Reference::Dispute)?;
-                self.accounts.insert(record.client, after);
-                Ok(Outcome::Applied)
-            }
-            Err(rejection) => Ok(Outcome::Rejected(rejection)),
-        }
-    }
-
-    /// Checks the conditions of a dispute, a resolve or a chargeback, in
-    /// order, and gives the account that it would leave, or the first
+    /// Checks the conditions of a dispute, a resolve or a chargeback, as
+    /// `reference` says, in order, and gives the account that it leaves and
+    /// the flag that it gives its referenced transaction, or the first
     /// condition that rejects it.
     ///
-    /// The referenced transaction is the record under the transaction ID,
-    /// if it is a withdrawal of the same client that was applied, under
-    /// dispute or not. The limit on the total of a dispute is checked before
-    /// the account is computed, so that every sum is exact.
+    /// The referenced transaction is the withdrawal under the transaction ID
+    /// in the store, if it is of the same client, under dispute or not. The
+    /// store holds the applied withdrawals of the shard's clients only, so a
+    /// deposit, a rejected withdrawal, another client's withdrawal and an ID
+    /// that no row has are no referenced transaction alike, whatever the
+    /// shard of that client. The limit on the total of a dispute is checked
+    /// before the account is computed, so that every sum is exact.
     fn decide_reference(
         &self,
         record: &InputRecord,
         account: &Account,
         reference: Reference,
-    ) -> Result<Result<Account, Rejection>, HistoryError> {
+    ) -> Result<Result<Applied, Rejection>, HistoryError> {
         if account.is_locked() {
             return Ok(Err(Rejection::Locked));
         }
-        let referenced = self.history.lookup(record.tx)?.filter(|referenced| {
-            referenced.client == record.client
-                && referenced.kind == Kind::Withdrawal
-                && referenced.status != Status::Rejected
-        });
+        let referenced = self
+            .history
+            .lookup(record.tx)?
+            .filter(|withdrawal| withdrawal.client == record.client);
         let Some(referenced) = referenced else {
             return Ok(Err(Rejection::NoReferencedTransaction));
         };
-        let under_dispute = referenced.status == Status::UnderDispute;
         let rejection = match reference {
-            Reference::Dispute if under_dispute => Some(Rejection::AlreadyUnderDispute),
+            Reference::Dispute if referenced.under_dispute => Some(Rejection::AlreadyUnderDispute),
             Reference::Dispute
                 if account.total().saturating_add(referenced.amount) > TOTAL_LIMIT =>
             {
                 Some(Rejection::TotalLimit)
             }
             Reference::Dispute => None,
-            Reference::Resolve | Reference::Chargeback if !under_dispute => {
+            Reference::Resolve | Reference::Chargeback if !referenced.under_dispute => {
                 Some(Rejection::NotUnderDispute)
             }
             Reference::Resolve | Reference::Chargeback => None,
         };
         Ok(match rejection {
             Some(rejection) => Err(rejection),
-            None => Ok(reference.apply(account, referenced.amount)),
+            None => Ok((
+                reference.apply(account, referenced.amount),
+                StoreChange::Flag(reference == Reference::Dispute),
+            )),
         })
     }
 }
@@ -378,10 +354,10 @@ mod tests {
 
     use rust_decimal::Decimal;
 
-    use super::{AMOUNT_LIMIT, CAPACITY, Engine, Outcome, Rejection, TOTAL_LIMIT};
+    use super::{AMOUNT_LIMIT, Engine, Outcome, Rejection, TOTAL_LIMIT};
     use crate::account::Account;
     use crate::history::tests::{FailingBackend, settings, store};
-    use crate::history::{HistoryError, HistoryStore, Kind, Record, Status};
+    use crate::history::{HistoryError, HistoryStore, Withdrawal};
     use crate::input::{InputRecord, TransactionType};
 
     /// The largest amount of a deposit or a withdrawal, and the smallest
@@ -389,10 +365,9 @@ mod tests {
     const AMOUNT_AT_LIMIT: &str = "10000000000000";
     const AMOUNT_ABOVE_LIMIT: &str = "10000000000000.0001";
 
-    /// An engine over a history store in memory, with a capacity that the
-    /// tests do not reach.
+    /// An engine over a history store in memory.
     fn engine() -> Engine {
-        Engine::new(store(1_000, 2), 1_000)
+        Engine::new(store(1_000, 2))
     }
 
     /// The decimal that `text` writes.
@@ -435,41 +410,44 @@ mod tests {
         record(TransactionType::Chargeback, client, tx, None)
     }
 
-    /// Processes `record`, which the engine applies.
+    /// Processes `record`, whose transaction ID is new if it is a deposit or
+    /// a withdrawal, and which the engine applies.
     fn applied(engine: &mut Engine, record: InputRecord) {
         assert_eq!(
-            engine.process(&record).unwrap(),
+            engine.process(&record, true).unwrap(),
             Outcome::Applied,
             "{record:?}"
         );
     }
 
-    /// Processes `record`, which the engine rejects for `rejection`, and
-    /// checks that no account changed.
-    fn rejected(engine: &mut Engine, record: InputRecord, rejection: Rejection) {
-        let before = engine.accounts.clone();
+    /// Processes `record`, whose transaction ID is new if `new_id`, and which
+    /// the engine rejects for `rejection`; checks that no account changed,
+    /// and that the store holds under its transaction ID what it held
+    /// before.
+    fn rejected_with(engine: &mut Engine, record: InputRecord, new_id: bool, rejection: Rejection) {
+        let accounts = engine.accounts.clone();
+        let kept = stored(engine, record.tx);
         assert_eq!(
-            engine.process(&record).unwrap(),
+            engine.process(&record, new_id).unwrap(),
             Outcome::Rejected(rejection),
             "{record:?}"
         );
-        assert_eq!(engine.accounts, before, "{record:?}");
+        assert_eq!(engine.accounts, accounts, "{record:?}");
+        assert_eq!(stored(engine, record.tx), kept, "{record:?}");
     }
 
-    /// Processes `record`, which is past the engine's capacity, and checks
-    /// that no account changed, and that the store holds no record under its
-    /// transaction ID, nor more records than before.
-    fn past_capacity(engine: &mut Engine, record: InputRecord) {
-        let before = engine.accounts.clone();
-        let kept = engine.kept;
-        assert_eq!(
-            engine.process(&record).unwrap(),
-            Outcome::PastCapacity,
-            "{record:?}"
-        );
-        assert_eq!(engine.accounts, before, "{record:?}");
-        assert_eq!(engine.kept, kept, "{record:?}");
-        assert_eq!(stored(engine, record.tx), None, "{record:?}");
+    /// Processes `record`, whose transaction ID is new if it is a deposit or
+    /// a withdrawal, and which the engine rejects for `rejection`, changing
+    /// nothing.
+    fn rejected(engine: &mut Engine, record: InputRecord, rejection: Rejection) {
+        rejected_with(engine, record, true, rejection);
+    }
+
+    /// Processes the deposit or withdrawal `record`, whose transaction ID is
+    /// not new, and which the engine rejects for `rejection`, changing
+    /// nothing.
+    fn rejected_repeated(engine: &mut Engine, record: InputRecord, rejection: Rejection) {
+        rejected_with(engine, record, false, rejection);
     }
 
     /// Checks the amounts and the lock of `client`'s account, with the total
@@ -493,18 +471,17 @@ mod tests {
         engine.accounts.insert(client, account);
     }
 
-    /// The record under `tx` in the engine's store.
-    fn stored(engine: &Engine, tx: u32) -> Option<Record> {
+    /// The withdrawal under `tx` in the engine's store.
+    fn stored(engine: &Engine, tx: u32) -> Option<Withdrawal> {
         engine.history.lookup(tx).unwrap()
     }
 
-    /// A record of the store.
-    fn kept(client: u16, amount: &str, kind: Kind, status: Status) -> Option<Record> {
-        Some(Record {
+    /// A withdrawal of the store.
+    fn kept(client: u16, amount: &str, under_dispute: bool) -> Option<Withdrawal> {
+        Some(Withdrawal {
             client,
             amount: dec(amount),
-            kind,
-            status,
+            under_dispute,
         })
     }
 
@@ -514,48 +491,35 @@ mod tests {
     fn each_rule_applies_its_transaction() {
         let mut engine = engine();
 
+        // A deposit changes no store.
         applied(&mut engine, deposit(1, 1, "10.5"));
         assert_account(&engine, 1, "10.5", "0", false);
-        assert_eq!(
-            stored(&engine, 1),
-            kept(1, "10.5", Kind::Deposit, Status::Applied)
-        );
+        assert_eq!(stored(&engine, 1), None);
 
         applied(&mut engine, withdrawal(1, 2, "4.25"));
         assert_account(&engine, 1, "6.25", "0", false);
-        assert_eq!(
-            stored(&engine, 2),
-            kept(1, "4.25", Kind::Withdrawal, Status::Applied)
-        );
+        assert_eq!(stored(&engine, 2), kept(1, "4.25", false));
 
         applied(&mut engine, dispute(1, 2));
         assert_account(&engine, 1, "6.25", "4.25", false);
-        assert_eq!(
-            stored(&engine, 2),
-            kept(1, "4.25", Kind::Withdrawal, Status::UnderDispute)
-        );
+        assert_eq!(stored(&engine, 2), kept(1, "4.25", true));
 
         applied(&mut engine, resolve(1, 2));
         assert_account(&engine, 1, "6.25", "0", false);
-        assert_eq!(
-            stored(&engine, 2),
-            kept(1, "4.25", Kind::Withdrawal, Status::Applied)
-        );
+        assert_eq!(stored(&engine, 2), kept(1, "4.25", false));
 
         // A withdrawal that was resolved can be disputed again.
         applied(&mut engine, dispute(1, 2));
         assert_account(&engine, 1, "6.25", "4.25", false);
         applied(&mut engine, chargeback(1, 2));
         assert_account(&engine, 1, "10.5", "0", true);
-        assert_eq!(
-            stored(&engine, 2),
-            kept(1, "4.25", Kind::Withdrawal, Status::Applied)
-        );
+        assert_eq!(stored(&engine, 2), kept(1, "4.25", false));
 
         // A withdrawal of exactly the available amount.
         applied(&mut engine, deposit(2, 3, "1.0001"));
         applied(&mut engine, withdrawal(2, 4, "1.0001"));
         assert_account(&engine, 2, "0", "0", false);
+        assert_eq!(stored(&engine, 4), kept(2, "1.0001", false));
 
         // A dispute's amount, if it has one, plays no part.
         applied(&mut engine, deposit(3, 5, "5"));
@@ -574,8 +538,7 @@ mod tests {
 
     /// A deposit is rejected for a locked account, no amount, an amount
     /// above the limit, a transaction ID that is not new, and a total that
-    /// would pass its limit; each time, the account is unchanged, and the
-    /// store keeps a rejected record under a new ID.
+    /// would pass its limit; each time, nothing changes.
     #[test]
     fn deposits_are_rejected_for_each_condition() {
         let mut engine = engine();
@@ -585,70 +548,35 @@ mod tests {
         applied(&mut engine, chargeback(1, 2));
 
         rejected(&mut engine, deposit(1, 3, "1"), Rejection::Locked);
-        assert_eq!(
-            stored(&engine, 3),
-            kept(1, "0", Kind::Deposit, Status::Rejected)
-        );
-
         rejected(
             &mut engine,
             record(TransactionType::Deposit, 3, 4, None),
             Rejection::NoAmount,
         );
-        assert_eq!(
-            stored(&engine, 4),
-            kept(3, "0", Kind::Deposit, Status::Rejected)
-        );
-        assert!(!engine.accounts.contains_key(&3));
-
         rejected(
             &mut engine,
             deposit(3, 5, AMOUNT_ABOVE_LIMIT),
             Rejection::AmountLimit,
         );
-        assert_eq!(
-            stored(&engine, 5),
-            kept(3, "0", Kind::Deposit, Status::Rejected)
-        );
-        assert!(!engine.accounts.contains_key(&3));
-
-        // The ID of an applied deposit, of another client.
-        rejected(&mut engine, deposit(3, 1, "1"), Rejection::IdNotNew);
-        assert_eq!(
-            stored(&engine, 1),
-            kept(1, "10", Kind::Deposit, Status::Applied)
-        );
-        // The ID of an applied withdrawal.
-        rejected(&mut engine, deposit(3, 2, "1"), Rejection::IdNotNew);
-        assert_eq!(
-            stored(&engine, 2),
-            kept(1, "4", Kind::Withdrawal, Status::Applied)
-        );
-        // The ID of a rejected deposit, which took it.
-        rejected(&mut engine, deposit(3, 4, "1"), Rejection::IdNotNew);
-        assert_eq!(
-            stored(&engine, 4),
-            kept(3, "0", Kind::Deposit, Status::Rejected)
-        );
+        rejected_repeated(&mut engine, deposit(3, 6, "1"), Rejection::IdNotNew);
         assert!(!engine.accounts.contains_key(&3));
 
         // A total one below its limit takes a deposit of 1, but not of
         // 1.0001.
         set_account(&mut engine, 2, "999999999999999999999999");
-        rejected(&mut engine, deposit(2, 6, "1.0001"), Rejection::TotalLimit);
-        assert_eq!(
-            stored(&engine, 6),
-            kept(2, "0", Kind::Deposit, Status::Rejected)
-        );
-        applied(&mut engine, deposit(2, 7, "1"));
+        rejected(&mut engine, deposit(2, 7, "1.0001"), Rejection::TotalLimit);
+        applied(&mut engine, deposit(2, 8, "1"));
 
         assert_account(&engine, 1, "10", "0", true);
         assert_account(&engine, 2, "1000000000000000000000000", "0", false);
+        for tx in [3, 4, 5, 6, 7, 8] {
+            assert_eq!(stored(&engine, tx), None, "{tx}");
+        }
     }
 
     /// A withdrawal is rejected for a locked account, no amount, an amount
     /// above the limit, a transaction ID that is not new, and funds that do
-    /// not cover it.
+    /// not cover it; a rejected withdrawal inserts no record.
     #[test]
     fn withdrawals_are_rejected_for_each_condition() {
         let mut engine = engine();
@@ -658,10 +586,6 @@ mod tests {
         applied(&mut engine, chargeback(1, 2));
 
         rejected(&mut engine, withdrawal(1, 3, "1"), Rejection::Locked);
-        assert_eq!(
-            stored(&engine, 3),
-            kept(1, "0", Kind::Withdrawal, Status::Rejected)
-        );
 
         applied(&mut engine, deposit(2, 4, "0.0001"));
         rejected(
@@ -669,35 +593,16 @@ mod tests {
             record(TransactionType::Withdrawal, 2, 5, None),
             Rejection::NoAmount,
         );
-        assert_eq!(
-            stored(&engine, 5),
-            kept(2, "0", Kind::Withdrawal, Status::Rejected)
-        );
-
         rejected(
             &mut engine,
             withdrawal(2, 6, AMOUNT_ABOVE_LIMIT),
             Rejection::AmountLimit,
         );
-        assert_eq!(
-            stored(&engine, 6),
-            kept(2, "0", Kind::Withdrawal, Status::Rejected)
-        );
-
-        rejected(&mut engine, withdrawal(2, 4, "0.0001"), Rejection::IdNotNew);
-        assert_eq!(
-            stored(&engine, 4),
-            kept(2, "0.0001", Kind::Deposit, Status::Applied)
-        );
-
+        rejected_repeated(&mut engine, withdrawal(2, 4, "0.0001"), Rejection::IdNotNew);
         rejected(
             &mut engine,
             withdrawal(2, 7, "0.0002"),
             Rejection::InsufficientFunds,
-        );
-        assert_eq!(
-            stored(&engine, 7),
-            kept(2, "0", Kind::Withdrawal, Status::Rejected)
         );
 
         // A client with no account has no funds, and gets no account.
@@ -707,13 +612,41 @@ mod tests {
             Rejection::InsufficientFunds,
         );
         assert!(!engine.accounts.contains_key(&3));
-        assert_eq!(
-            stored(&engine, 8),
-            kept(3, "0", Kind::Withdrawal, Status::Rejected)
-        );
 
         assert_account(&engine, 1, "10", "0", true);
         assert_account(&engine, 2, "0.0001", "0", false);
+        for tx in [3, 4, 5, 6, 7, 8] {
+            assert_eq!(stored(&engine, tx), None, "{tx}");
+        }
+    }
+
+    /// A deposit or a withdrawal whose transaction ID is not new is
+    /// rejected, whether the ID is that of a withdrawal in the store or not,
+    /// and leaves the withdrawal there as it was; for a locked account, it
+    /// is rejected for the lock, which comes first.
+    #[test]
+    fn ids_that_are_not_new_are_rejected() {
+        let mut engine = engine();
+        applied(&mut engine, deposit(1, 1, "10"));
+        applied(&mut engine, withdrawal(1, 2, "4"));
+        applied(&mut engine, dispute(1, 2));
+
+        // The IDs of the deposit and of the withdrawal, by their client and
+        // by another.
+        for client in [1, 2] {
+            rejected_repeated(&mut engine, deposit(client, 1, "1"), Rejection::IdNotNew);
+            rejected_repeated(&mut engine, deposit(client, 2, "1"), Rejection::IdNotNew);
+            rejected_repeated(&mut engine, withdrawal(client, 1, "1"), Rejection::IdNotNew);
+            rejected_repeated(&mut engine, withdrawal(client, 2, "1"), Rejection::IdNotNew);
+        }
+        assert_eq!(stored(&engine, 2), kept(1, "4", true));
+
+        applied(&mut engine, chargeback(1, 2));
+        rejected_repeated(&mut engine, deposit(1, 1, "1"), Rejection::Locked);
+        rejected_repeated(&mut engine, withdrawal(1, 2, "1"), Rejection::Locked);
+        assert_eq!(stored(&engine, 2), kept(1, "4", false));
+        assert_account(&engine, 1, "10", "0", true);
+        assert!(!engine.accounts.contains_key(&2));
     }
 
     /// A dispute is rejected for a locked account, no referenced
@@ -729,16 +662,10 @@ mod tests {
         applied(&mut engine, dispute(1, 2));
         applied(&mut engine, chargeback(1, 2));
         rejected(&mut engine, dispute(1, 3), Rejection::Locked);
-        assert_eq!(
-            stored(&engine, 3),
-            kept(1, "1", Kind::Withdrawal, Status::Applied)
-        );
+        assert_eq!(stored(&engine, 3), kept(1, "1", false));
         // A withdrawal that was charged back cannot be disputed again.
         rejected(&mut engine, dispute(1, 2), Rejection::Locked);
-        assert_eq!(
-            stored(&engine, 2),
-            kept(1, "4", Kind::Withdrawal, Status::Applied)
-        );
+        assert_eq!(stored(&engine, 2), kept(1, "4", false));
 
         // Nothing under the ID; a deposit; another client's withdrawal; a
         // rejected withdrawal.
@@ -749,47 +676,19 @@ mod tests {
             withdrawal(3, 9, "100"),
             Rejection::InsufficientFunds,
         );
-        rejected(
-            &mut engine,
-            dispute(3, 99),
-            Rejection::NoReferencedTransaction,
-        );
-        assert_eq!(stored(&engine, 99), None);
-        rejected(
-            &mut engine,
-            dispute(3, 7),
-            Rejection::NoReferencedTransaction,
-        );
-        assert_eq!(
-            stored(&engine, 7),
-            kept(3, "5", Kind::Deposit, Status::Applied)
-        );
-        rejected(
-            &mut engine,
-            dispute(4, 8),
-            Rejection::NoReferencedTransaction,
-        );
-        assert_eq!(
-            stored(&engine, 8),
-            kept(3, "1", Kind::Withdrawal, Status::Applied)
-        );
+        for (client, tx) in [(3, 99), (3, 7), (4, 8), (3, 9)] {
+            rejected(
+                &mut engine,
+                dispute(client, tx),
+                Rejection::NoReferencedTransaction,
+            );
+        }
         assert!(!engine.accounts.contains_key(&4));
-        rejected(
-            &mut engine,
-            dispute(3, 9),
-            Rejection::NoReferencedTransaction,
-        );
-        assert_eq!(
-            stored(&engine, 9),
-            kept(3, "0", Kind::Withdrawal, Status::Rejected)
-        );
+        assert_eq!(stored(&engine, 8), kept(3, "1", false));
 
         applied(&mut engine, dispute(3, 8));
         rejected(&mut engine, dispute(3, 8), Rejection::AlreadyUnderDispute);
-        assert_eq!(
-            stored(&engine, 8),
-            kept(3, "1", Kind::Withdrawal, Status::UnderDispute)
-        );
+        assert_eq!(stored(&engine, 8), kept(3, "1", true));
 
         // A total one below its limit cannot take the 2 of withdrawal 11
         // back.
@@ -797,10 +696,7 @@ mod tests {
         applied(&mut engine, withdrawal(5, 11, "2"));
         set_account(&mut engine, 5, "999999999999999999999999");
         rejected(&mut engine, dispute(5, 11), Rejection::TotalLimit);
-        assert_eq!(
-            stored(&engine, 11),
-            kept(5, "2", Kind::Withdrawal, Status::Applied)
-        );
+        assert_eq!(stored(&engine, 11), kept(5, "2", false));
 
         assert_account(&engine, 1, "9", "0", true);
         assert_account(&engine, 3, "4", "1", false);
@@ -824,8 +720,7 @@ mod tests {
             applied(&mut engine, dispute(1, 3));
             applied(&mut engine, chargeback(1, 2));
             rejected(&mut engine, ending(1, 3), Rejection::Locked);
-            let under_dispute = kept(1, "1", Kind::Withdrawal, Status::UnderDispute);
-            assert_eq!(stored(&engine, 3), under_dispute, "{name}");
+            assert_eq!(stored(&engine, 3), kept(1, "1", true), "{name}");
 
             // Nothing under the ID; a deposit; another client's withdrawal; a
             // rejected withdrawal.
@@ -834,35 +729,18 @@ mod tests {
             applied(&mut engine, dispute(2, 7));
             rejected(
                 &mut engine,
-                ending(3, 99),
-                Rejection::NoReferencedTransaction,
-            );
-            rejected(
-                &mut engine,
-                ending(2, 4),
-                Rejection::NoReferencedTransaction,
-            );
-            rejected(
-                &mut engine,
-                ending(3, 7),
-                Rejection::NoReferencedTransaction,
-            );
-            rejected(
-                &mut engine,
                 withdrawal(3, 8, "1"),
                 Rejection::InsufficientFunds,
             );
-            rejected(
-                &mut engine,
-                ending(3, 8),
-                Rejection::NoReferencedTransaction,
-            );
+            for (client, tx) in [(3, 99), (2, 4), (3, 7), (3, 8)] {
+                rejected(
+                    &mut engine,
+                    ending(client, tx),
+                    Rejection::NoReferencedTransaction,
+                );
+            }
             assert!(!engine.accounts.contains_key(&3), "{name}");
-            assert_eq!(
-                stored(&engine, 7),
-                kept(2, "0.0001", Kind::Withdrawal, Status::UnderDispute),
-                "{name}"
-            );
+            assert_eq!(stored(&engine, 7), kept(2, "0.0001", true), "{name}");
 
             // Not under dispute: never disputed, and no longer.
             applied(&mut engine, deposit(5, 10, "3"));
@@ -871,11 +749,7 @@ mod tests {
             applied(&mut engine, dispute(5, 11));
             applied(&mut engine, resolve(5, 11));
             rejected(&mut engine, ending(5, 11), Rejection::NotUnderDispute);
-            assert_eq!(
-                stored(&engine, 11),
-                kept(5, "2", Kind::Withdrawal, Status::Applied),
-                "{name}"
-            );
+            assert_eq!(stored(&engine, 11), kept(5, "2", false), "{name}");
 
             assert_account(&engine, 1, "9", "1", true);
             assert_account(&engine, 2, "4.9999", "0.0001", false);
@@ -894,7 +768,7 @@ mod tests {
         applied(&mut engine, dispute(1, 2));
         applied(&mut engine, chargeback(1, 2));
         // Locked, and no amount, and not a new ID.
-        rejected(
+        rejected_repeated(
             &mut engine,
             record(TransactionType::Deposit, 1, 1, None),
             Rejection::Locked,
@@ -906,22 +780,22 @@ mod tests {
             Rejection::Locked,
         );
         // Locked, and not a new ID, and not covered.
-        rejected(&mut engine, withdrawal(1, 1, "99"), Rejection::Locked);
+        rejected_repeated(&mut engine, withdrawal(1, 1, "99"), Rejection::Locked);
         // Locked, and no referenced transaction.
         rejected(&mut engine, dispute(1, 99), Rejection::Locked);
         // Locked, and not under dispute.
         rejected(&mut engine, resolve(1, 2), Rejection::Locked);
 
-        // Client 2: 5 available, with deposit 3.
+        // Client 2: 5 available.
         applied(&mut engine, deposit(2, 3, "5"));
         // No amount, and not a new ID.
-        rejected(
+        rejected_repeated(
             &mut engine,
             record(TransactionType::Withdrawal, 2, 3, None),
             Rejection::NoAmount,
         );
         // Above the limit, and not a new ID.
-        rejected(
+        rejected_repeated(
             &mut engine,
             deposit(2, 3, AMOUNT_ABOVE_LIMIT),
             Rejection::AmountLimit,
@@ -933,21 +807,18 @@ mod tests {
             Rejection::AmountLimit,
         );
         // Not a new ID, and not covered.
-        rejected(&mut engine, withdrawal(2, 1, "99"), Rejection::IdNotNew);
+        rejected_repeated(&mut engine, withdrawal(2, 1, "99"), Rejection::IdNotNew);
 
         // Client 3: a total one below its limit.
         set_account(&mut engine, 3, "999999999999999999999999");
         // Not a new ID, and past the limit on the total.
-        rejected(&mut engine, deposit(3, 3, "2"), Rejection::IdNotNew);
+        rejected_repeated(&mut engine, deposit(3, 3, "2"), Rejection::IdNotNew);
         // Already under dispute, and past the limit on the total.
         applied(&mut engine, withdrawal(3, 5, "2"));
         applied(&mut engine, dispute(3, 5));
         assert_account(&engine, 3, "999999999999999999999997", "2", false);
         rejected(&mut engine, dispute(3, 5), Rejection::AlreadyUnderDispute);
-        assert_eq!(
-            stored(&engine, 5),
-            kept(3, "2", Kind::Withdrawal, Status::UnderDispute)
-        );
+        assert_eq!(stored(&engine, 5), kept(3, "2", true));
     }
 
     /// Amounts of exactly the limit are applied, and of 0.0001 more,
@@ -968,9 +839,8 @@ mod tests {
             withdrawal(1, 5, AMOUNT_ABOVE_LIMIT),
             Rejection::AmountLimit,
         );
-        for tx in [3, 5] {
-            assert_eq!(stored(&engine, tx).unwrap().status, Status::Rejected);
-        }
+        assert_eq!(stored(&engine, 4), kept(1, AMOUNT_AT_LIMIT, false));
+        assert_eq!(stored(&engine, 5), None);
         // The withdrawal at the limit can be disputed, as its amount is that
         // of an applied withdrawal.
         applied(&mut engine, dispute(1, 4));
@@ -986,14 +856,12 @@ mod tests {
         let mut engine = engine();
         set_account(&mut engine, 1, "999999999999999999999997");
         for (tx, amount) in [(1, "1.0"), (2, "2.0")] {
-            let withdrawal = Record {
+            let withdrawal = Withdrawal {
                 client: 1,
                 amount: dec(amount),
-                kind: Kind::Withdrawal,
-                status: Status::Applied,
+                under_dispute: false,
             };
-            assert!(engine.history.insert(tx, withdrawal).unwrap());
-            engine.kept += 1;
+            engine.history.insert(tx, withdrawal).unwrap();
         }
 
         applied(&mut engine, deposit(1, 3, "1.0"));
@@ -1007,92 +875,39 @@ mod tests {
         assert_account(&engine, 1, "999999999999999999999998", "2", false);
         let account = engine.accounts.get(&1).unwrap();
         assert_eq!(account.total(), TOTAL_LIMIT);
-        assert_eq!(
-            stored(&engine, 1),
-            kept(1, "1.0", Kind::Withdrawal, Status::Applied)
-        );
-        assert_eq!(
-            stored(&engine, 2),
-            kept(1, "2.0", Kind::Withdrawal, Status::UnderDispute)
-        );
-        for tx in [4, 5] {
-            assert_eq!(
-                stored(&engine, tx),
-                kept(1, "0", Kind::Deposit, Status::Rejected)
-            );
-        }
-    }
-
-    /// An engine that keeps three transaction IDs stops at a deposit or a
-    /// withdrawal with a fourth, whatever its account, and inserts nothing;
-    /// it decides as before a deposit or a withdrawal whose ID it keeps, and
-    /// any dispute, resolve or chargeback.
-    #[test]
-    fn a_new_id_past_the_capacity_stops_the_engine() {
-        let mut engine = Engine::new(store(1_000, 2), 3);
-        applied(&mut engine, deposit(1, 1, "10"));
-        rejected(
-            &mut engine,
-            withdrawal(2, 2, "5"),
-            Rejection::InsufficientFunds,
-        );
-        applied(&mut engine, withdrawal(1, 3, "4"));
-        assert_eq!(engine.kept, 3);
-
-        past_capacity(&mut engine, deposit(3, 4, "1"));
-        past_capacity(&mut engine, withdrawal(1, 5, "1"));
-        // Even a withdrawal that no rule would apply.
-        past_capacity(&mut engine, withdrawal(2, 6, AMOUNT_ABOVE_LIMIT));
-        rejected(&mut engine, deposit(3, 2, "1"), Rejection::IdNotNew);
-        rejected(&mut engine, withdrawal(1, 1, "1"), Rejection::IdNotNew);
-        assert!(!engine.accounts.contains_key(&3));
-
-        applied(&mut engine, dispute(1, 3));
-        rejected(
-            &mut engine,
-            dispute(2, 2),
-            Rejection::NoReferencedTransaction,
-        );
-        applied(&mut engine, chargeback(1, 3));
-        assert_account(&engine, 1, "10", "0", true);
-
-        // A locked account: a new ID is past the capacity before the lock is
-        // checked; an ID already kept is rejected for the lock.
-        past_capacity(&mut engine, deposit(1, 7, "1"));
-        rejected(&mut engine, deposit(1, 1, "1"), Rejection::Locked);
-        assert_eq!(engine.kept, 3);
-        assert_eq!(
-            stored(&engine, 2),
-            kept(2, "0", Kind::Withdrawal, Status::Rejected)
-        );
+        assert_eq!(stored(&engine, 1), kept(1, "1.0", false));
+        assert_eq!(stored(&engine, 2), kept(1, "2.0", true));
     }
 
     /// The error of a store that fails is returned, the account is
-    /// unchanged, and every call after it gives the error of an unusable
-    /// store.
+    /// unchanged, and every call that reaches the store after it gives the
+    /// error of an unusable store.
     #[test]
     fn a_failing_store_is_returned() {
         let (backend, budget) = FailingBackend::new(u64::MAX);
         let store = HistoryStore::with_backend(backend, settings(1, 1)).unwrap();
-        let mut engine = Engine::new(store, CAPACITY);
+        let mut engine = Engine::new(store);
+        applied(&mut engine, deposit(1, 1, "5"));
         budget.store(0, Ordering::SeqCst);
-        let result = engine.process(&deposit(1, 1, "1"));
+        let result = engine.process(&withdrawal(1, 2, "1"), true);
         assert!(matches!(result, Err(HistoryError::Write(_))), "{result:?}");
-        assert!(!engine.accounts.contains_key(&1));
-        let result = engine.process(&deposit(1, 2, "1"));
+        assert_account(&engine, 1, "5", "0", false);
+        let result = engine.process(&dispute(1, 2), true);
         assert!(matches!(result, Err(HistoryError::Unusable)), "{result:?}");
+        let result = engine.process(&withdrawal(1, 3, "1"), true);
+        assert!(matches!(result, Err(HistoryError::Unusable)), "{result:?}");
+        assert_account(&engine, 1, "5", "0", false);
         let result = engine.into_accounts();
         assert!(matches!(result, Err(HistoryError::Unusable)), "{result:?}");
     }
 
-    /// The limits and the capacity have the values that the engine reports.
+    /// The limits have the values that the engine reports.
     #[test]
-    fn the_limits_and_the_capacity() {
+    fn the_limits() {
         assert_eq!(AMOUNT_LIMIT, dec(AMOUNT_AT_LIMIT));
         assert_eq!(AMOUNT_LIMIT.scale(), 0);
         assert_eq!(TOTAL_LIMIT, Decimal::from(10_u128.pow(24)));
         assert_eq!(TOTAL_LIMIT.scale(), 0);
-        assert_eq!(CAPACITY, 50_000_000);
     }
 
     /// The conditions, as the report of a rejected transaction gives them.

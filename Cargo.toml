@@ -1,14 +1,26 @@
 [package]
 name = "sper"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 
 [dependencies]
 csv = "1.4"
 redb = "5.0"
+roaring = "0.12"
 rust_decimal = "1.43"
 serde = { version = "1.0", features = ["derive"] }
 tempfile = "3.27"
+
+# The tests on large inputs, which take minutes, are a test crate of their
+# own, built only with this feature, which changes nothing in the engine:
+# cargo test --release --features stress --test stress -- --test-threads=1
+[features]
+stress = []
+
+[[test]]
+name = "stress"
+path = "tests/stress.rs"
+required-features = ["stress"]
 
 [lints.rust]
 unsafe_code = "forbid"

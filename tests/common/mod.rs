@@ -1,6 +1,6 @@
 //! What the system tests share: running the binary of the engine, with its
-//! input written into a pipe; watching its memory while it runs; reading the
-//! accounts that it writes; and generating large inputs.
+//! input written into a pipe; watching its memory and its files while it
+//! runs; reading the accounts that it writes; and generating large inputs.
 //!
 //! Each test crate uses only some of these functions.
 #![allow(dead_code)]
@@ -10,10 +10,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufWriter, Read, Write};
 use std::ops::RangeInclusive;
+#[cfg(target_os = "linux")]
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::{self, JoinHandle};
 #[cfg(target_os = "linux")]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rust_decimal::Decimal;
 
@@ -56,6 +58,17 @@ pub struct Balances {
     pub locked: bool,
 }
 
+/// The peaks that [`Running::watch`] read while the engine ran, each 0 if
+/// none could be read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Peaks {
+    /// The peak resident set size, in bytes.
+    pub resident: u64,
+    /// The largest total size of the files in the directory watched that the
+    /// engine held open, in bytes.
+    pub files: u64,
+}
+
 /// An engine that is running, with the thread that writes its input and
 /// those that read its standard output and error, if they are piped.
 ///
@@ -87,22 +100,25 @@ impl Running {
         })
     }
 
-    /// Waits for the engine to end as [`Running::wait`] does, reading its
-    /// peak resident set size every 10 ms while it runs; gives also the
-    /// largest peak read, in bytes, or `None` if the engine ended before
-    /// one could be read.
+    /// Waits for the engine to end as [`Running::wait`] does, reading every
+    /// 10 ms while it runs its peak resident set size, and the total size of
+    /// the files in `dir` that it holds open; gives also the largest of
+    /// each, as [`Peaks`].
     ///
-    /// Linux keeps the peak of each process; only a growth in the last
-    /// 10 ms of a run can go unseen.
+    /// Linux keeps the peak of each process, so only a growth in the last
+    /// 10 ms of a run can go unseen; the largest total of the files misses
+    /// only a growth undone within 10 ms, as by the closing of the files at
+    /// the end of a run.
     #[cfg(target_os = "linux")]
-    pub fn watch(mut self) -> io::Result<(Ran, Option<u64>)> {
+    pub fn watch(mut self, dir: &Path) -> io::Result<(Ran, Peaks)> {
         let pid = self.child.id();
-        let mut peak = None;
+        let mut peaks = Peaks::default();
         while self.child.try_wait()?.is_none() {
-            peak = peak.max(peak_resident_bytes(pid));
+            peaks.resident = peaks.resident.max(peak_resident_bytes(pid).unwrap_or(0));
+            peaks.files = peaks.files.max(file_bytes(pid, dir).unwrap_or(0));
             thread::sleep(Duration::from_millis(10));
         }
-        Ok((self.wait()?, peak))
+        Ok((self.wait()?, peaks))
     }
 }
 
@@ -146,6 +162,78 @@ pub fn peak_resident_bytes(pid: u32) -> Option<u64> {
     kib.checked_mul(1024)
 }
 
+/// A file that a process holds open, as a link of `/proc/PID/fd` names it.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenFile {
+    /// The path that the link names, which ends with ` (deleted)` once the
+    /// file has no name.
+    pub target: PathBuf,
+    /// The size of the file, in bytes.
+    pub bytes: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl OpenFile {
+    /// Whether the file has no name: its link says it is deleted.
+    pub fn is_deleted(&self) -> bool {
+        self.target.to_string_lossy().ends_with(" (deleted)")
+    }
+}
+
+/// The files in `dir` that the process `pid` holds open, as the links of
+/// `/proc/PID/fd` name them, or `None` if the links cannot be listed, as
+/// once the process has been waited for.
+///
+/// A link names the path of its file, in which `dir` is the directory that
+/// `fs::canonicalize` gives; `fs::metadata` follows the link to the open
+/// file, even once the file has no name. A link that goes away while it is
+/// read, as when the process closes the file, is left out.
+#[cfg(target_os = "linux")]
+pub fn open_files(pid: u32, dir: &Path) -> Option<Vec<OpenFile>> {
+    let dir = fs::canonicalize(dir).ok()?;
+    let links = fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    let files = links
+        .flatten()
+        .filter_map(|link| {
+            let target = fs::read_link(link.path()).ok()?;
+            if !target.starts_with(&dir) {
+                return None;
+            }
+            let bytes = fs::metadata(link.path()).ok()?.len();
+            Some(OpenFile { target, bytes })
+        })
+        .collect();
+    Some(files)
+}
+
+/// The total size of the files in `dir` that the process `pid` holds open,
+/// in bytes, as [`open_files`] gives them.
+#[cfg(target_os = "linux")]
+pub fn file_bytes(pid: u32, dir: &Path) -> Option<u64> {
+    Some(open_files(pid, dir)?.iter().map(|file| file.bytes).sum())
+}
+
+/// Waits until the total size of the files in `dir` that the process `pid`
+/// holds open, read every 10 ms, has not changed for a second.
+///
+/// A test that has written all its rows calls it before it closes the
+/// engine's standard input, so that the engine has processed every row,
+/// and has not yet closed its files, when the total is read.
+#[cfg(target_os = "linux")]
+pub fn hold(pid: u32, dir: &Path) {
+    let mut total = file_bytes(pid, dir);
+    let mut since = Instant::now();
+    while since.elapsed() < Duration::from_secs(1) {
+        thread::sleep(Duration::from_millis(10));
+        let now = file_bytes(pid, dir);
+        if now != total {
+            total = now;
+            since = Instant::now();
+        }
+    }
+}
+
 /// A command that runs the binary of the engine, the one that `cargo run`
 /// runs, built with the profile of the tests, with its standard output and
 /// error piped.
@@ -185,20 +273,23 @@ pub fn file_size_limit(bytes: u64) -> io::Result<String> {
 /// Starts `command` with its standard input piped, and has `feed` write into
 /// that pipe from a thread of its own, so that the engine can write its
 /// output meanwhile; and reads its standard output and error, if they are
-/// piped, each from a thread of its own. The thread that writes ignores a
-/// broken pipe, which a run that stops before reading all its input leaves.
+/// piped, each from a thread of its own. `feed` is given the pipe and the
+/// engine's process ID, and the pipe closes once it returns. The thread that
+/// writes ignores a broken pipe, which a run that stops before reading all
+/// its input leaves.
 pub fn spawn<F>(command: &mut Command, feed: F) -> io::Result<Running>
 where
-    F: FnOnce(&mut dyn Write) -> io::Result<()> + Send + 'static,
+    F: FnOnce(&mut dyn Write, u32) -> io::Result<()> + Send + 'static,
 {
     let mut child = command.stdin(Stdio::piped()).spawn()?;
+    let pid = child.id();
     let stdin = child
         .stdin
         .take()
         .ok_or_else(|| io::Error::other("the engine has no standard input"))?;
     let feeder = thread::Builder::new().spawn(move || {
         let mut pipe = BufWriter::new(stdin);
-        match feed(&mut pipe).and_then(|()| pipe.flush()) {
+        match feed(&mut pipe, pid).and_then(|()| pipe.flush()) {
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
             result => result,
         }
@@ -217,7 +308,7 @@ where
 /// of its own, and waits for it to end.
 pub fn run(command: &mut Command, input: &[u8]) -> io::Result<Ran> {
     let input = input.to_vec();
-    spawn(command, move |pipe| pipe.write_all(&input))?.wait()
+    spawn(command, move |pipe, _| pipe.write_all(&input))?.wait()
 }
 
 /// Reads the accounts that the engine wrote to its standard output, and
@@ -308,6 +399,30 @@ pub fn scrambled(position: u64) -> u64 {
     position.wrapping_mul(SCRAMBLE) & u64::from(u32::MAX)
 }
 
+/// Writes the header row and then `groups` groups of four rows of the
+/// reference workload, for the client IDs 1 to 1,000 in turn: group g,
+/// from 1, is for the client ID 1 plus the remainder of g - 1 divided by
+/// 1,000, and holds a deposit of 2.0, with the scrambled position 2g - 1 as
+/// its transaction ID; a withdrawal of 1.0, with the scrambled position 2g;
+/// and a dispute and a resolve of that withdrawal. Each group adds 1 to the
+/// available amount and the total of its client.
+pub fn mixed<W: Write>(groups: u64, mut out: W) -> io::Result<()> {
+    writeln!(out, "{INPUT_HEADER}")?;
+    for group in 1..=groups {
+        let client = (group - 1) % 1_000 + 1;
+        let deposit = scrambled(2 * group - 1);
+        let withdrawal = scrambled(2 * group);
+        write!(
+            out,
+            "deposit, {client}, {deposit}, 2.0\n\
+             withdrawal, {client}, {withdrawal}, 1.0\n\
+             dispute, {client}, {withdrawal},\n\
+             resolve, {client}, {withdrawal},\n"
+        )?;
+    }
+    out.flush()
+}
+
 /// Writes the deposits of 1.0 at `positions`, counted from 1: the deposit at
 /// position i has as its client ID 1 plus the remainder of i - 1 divided by
 /// 1,000, and as its transaction ID the scrambled position. As the inverse
@@ -321,20 +436,11 @@ pub fn deposits<W: Write + ?Sized>(positions: RangeInclusive<u64>, out: &mut W) 
     Ok(())
 }
 
-/// Writes the header row and then `rows` deposits of 1.0, those at the
-/// positions 1 to `rows`: with client IDs cycling from 1 to 1,000 and
-/// distinct transaction IDs in a scrambled order.
-pub fn generate<W: Write>(rows: u64, mut out: W) -> io::Result<()> {
-    writeln!(out, "{INPUT_HEADER}")?;
-    deposits(1..=rows, &mut out)?;
-    out.flush()
-}
-
 /// Writes the stress input: the header row, and then `STRESS_GROUPS` groups
 /// of three rows, for the client IDs 0 to 65,535 in turn: a deposit of 2.0,
 /// a withdrawal of 1.0 and a dispute of that withdrawal, never resolved. The
 /// deposits and withdrawals, in the order of the rows, take the transaction
-/// IDs of the positions 1 to 50,000,000, scrambled as `deposits` scrambles
+/// IDs of the positions 1 to 50,000,000, scrambled as `mixed` scrambles
 /// them.
 pub fn stress<W: Write>(mut out: W) -> io::Result<()> {
     writeln!(out, "{INPUT_HEADER}")?;

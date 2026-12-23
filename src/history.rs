@@ -1,14 +1,16 @@
-//! The transaction history: every deposit and withdrawal that the engine has
-//! read, applied or rejected, kept for the whole run.
+//! The transaction history of a shard: every withdrawal of the shard's
+//! clients that the engine applied, kept for the whole run.
 //!
-//! A dispute may reference any earlier withdrawal, and a repeated transaction
-//! ID must be found however far back its first use was, so the history grows
-//! with the input. [`HistoryStore`] keeps it in a `redb` database, in an
-//! anonymous temporary file that the operating system deletes when the run
-//! ends, even if the process is killed; memory holds only the database's
-//! cache. The rest of the engine reaches the records only through the
-//! store's operations: look up a transaction ID, insert a record, and set or
-//! clear the under-dispute flag of a record.
+//! A dispute may reference any earlier withdrawal of its client, however far
+//! back, so the history grows with the input. [`HistoryStore`] keeps it in a
+//! `redb` database, in an anonymous temporary file that the operating system
+//! deletes when the run ends, even if the process is killed; memory holds
+//! only the database's cache. The rest of the engine reaches the withdrawals
+//! only through the store's operations: look up a transaction ID, insert a
+//! withdrawal, and set or clear the under-dispute flag of a withdrawal.
+//!
+//! No deposit is kept, nor any rejected withdrawal: whether a transaction ID
+//! is new is decided before a row reaches the engine.
 
 use std::fmt;
 use std::num::NonZeroU64;
@@ -20,20 +22,22 @@ use redb::{
 use rust_decimal::Decimal;
 
 /// The length of a record in the table, in bytes.
-const RECORD_LEN: usize = 20;
+const RECORD_LEN: usize = 19;
 
-/// The table of the history: from transaction ID to the bytes of its record.
-const TRANSACTIONS: TableDefinition<u32, [u8; RECORD_LEN]> = TableDefinition::new("transactions");
+/// The table of the history: from transaction ID to the bytes of the
+/// withdrawal's record.
+const WITHDRAWALS: TableDefinition<u32, [u8; RECORD_LEN]> = TableDefinition::new("withdrawals");
 
-/// The largest number of places past the decimal point that the amount of an
-/// applied record may have, as the input allows no more.
+/// The largest number of places past the decimal point that the amount of a
+/// withdrawal may have, as the input allows no more.
 const AMOUNT_MAX_SCALE: u32 = 4;
 
-/// The size of the store's cache, in bytes, which bounds the database's read
-/// cache and write buffer together: 256 MiB.
-const HISTORY_CACHE_BYTES: usize = 256 * 1024 * 1024;
+/// The size of a store's cache, in bytes, which bounds the database's read
+/// cache and write buffer together: 8 MiB, so that the stores of the 32
+/// shards take 256 MiB among them.
+const HISTORY_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
-/// The number of inserts and flag changes after which the store commits its
+/// The number of inserts and flag changes after which a store commits its
 /// write transaction: 1,000,000.
 ///
 /// A write transaction copies each page of the database that it changes
@@ -42,7 +46,7 @@ const HISTORY_CACHE_BYTES: usize = 256 * 1024 * 1024;
 /// open transaction has written, which a smaller batch keeps short.
 const HISTORY_BATCH: NonZeroU64 = non_zero(1_000_000);
 
-/// How many commits the store makes for each durable one: 1, so that every
+/// How many commits a store makes for each durable one: 1, so that every
 /// commit is durable.
 ///
 /// Until a durable commit, `redb` cannot reuse the pages that the commits
@@ -75,7 +79,7 @@ pub struct HistorySettings {
 }
 
 impl Default for HistorySettings {
-    /// The settings that the engine starts with.
+    /// The settings that the engine starts each store with.
     fn default() -> HistorySettings {
         HistorySettings {
             cache_bytes: HISTORY_CACHE_BYTES,
@@ -85,141 +89,70 @@ impl Default for HistorySettings {
     }
 }
 
-/// The type of a transaction that the history keeps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    /// A deposit.
-    Deposit,
-    /// A withdrawal.
-    Withdrawal,
-}
-
-impl Kind {
-    /// The byte that stands for the type in a record.
-    fn to_byte(self) -> u8 {
-        match self {
-            Kind::Deposit => 0,
-            Kind::Withdrawal => 1,
-        }
-    }
-
-    /// The type that `byte` stands for, if any.
-    fn from_byte(byte: u8) -> Option<Kind> {
-        match byte {
-            0 => Some(Kind::Deposit),
-            1 => Some(Kind::Withdrawal),
-            _ => None,
-        }
-    }
-}
-
-/// What became of a transaction that the history keeps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Status {
-    /// Applied, and not under dispute.
-    Applied,
-    /// Applied, and under dispute.
-    UnderDispute,
-    /// Rejected: kept only so that its transaction ID is no longer new.
-    Rejected,
-}
-
-impl Status {
-    /// The byte that stands for the status in a record.
-    fn to_byte(self) -> u8 {
-        match self {
-            Status::Applied => 0,
-            Status::UnderDispute => 1,
-            Status::Rejected => 2,
-        }
-    }
-
-    /// The status that `byte` stands for, if any.
-    fn from_byte(byte: u8) -> Option<Status> {
-        match byte {
-            0 => Some(Status::Applied),
-            1 => Some(Status::UnderDispute),
-            2 => Some(Status::Rejected),
-            _ => None,
-        }
-    }
-}
-
-/// The record of a deposit or a withdrawal, as the history keeps it under its
+/// A withdrawal that the engine applied, as the history keeps it under its
 /// transaction ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Record {
+pub struct Withdrawal {
     /// The client ID.
     pub client: u16,
-    /// The amount of an applied transaction, greater than zero; zero for a
-    /// rejected one.
+    /// The amount: greater than zero, with at most four places past the
+    /// decimal point.
     pub amount: Decimal,
-    /// The type of the transaction.
-    pub kind: Kind,
-    /// What became of the transaction.
-    pub status: Status,
+    /// Whether the withdrawal is under dispute.
+    pub under_dispute: bool,
 }
 
-impl Record {
-    /// The 20 bytes of the record in the table:
+impl Withdrawal {
+    /// The 19 bytes of the record in the table:
     ///
     /// - bytes 0 and 1: the client ID, a little-endian `u16`;
     /// - bytes 2 to 17: the amount, as `Decimal::serialize` gives it;
-    /// - byte 18: the type, 0 for a deposit and 1 for a withdrawal;
-    /// - byte 19: the status, 0 for applied, 1 for under dispute and 2 for
-    ///   rejected.
+    /// - byte 18: the under-dispute flag, 0 for no and 1 for yes.
     ///
     /// The file lives for one run, and only the build that wrote it reads it,
     /// so the layout carries no version.
     fn to_bytes(self) -> [u8; RECORD_LEN] {
         let mut bytes = [0; RECORD_LEN];
-        let [client_low, client_high, amount @ .., kind, status] = &mut bytes;
+        let [client_low, client_high, amount @ .., flag] = &mut bytes;
         [*client_low, *client_high] = self.client.to_le_bytes();
         *amount = self.amount.serialize();
-        *kind = self.kind.to_byte();
-        *status = self.status.to_byte();
+        *flag = u8::from(self.under_dispute);
         bytes
     }
 
-    /// Reads a record back from the bytes that [`Record::to_bytes`] gives, or
-    /// gives `None` for the bytes of a corrupt record:
+    /// Reads a withdrawal back from the bytes that [`Withdrawal::to_bytes`]
+    /// gives, or gives `None` for the bytes of a corrupt record:
     ///
-    /// - a type byte that is not 0 or 1, or a status byte that is not 0, 1 or
-    ///   2;
+    /// - a flag byte that is not 0 or 1;
     /// - amount bytes that do not come back unchanged when
     ///   `Decimal::deserialize` reads them and `Decimal::serialize` writes the
     ///   amount again: `deserialize` never fails, but drops the bits of the
     ///   flags that `Decimal` does not use, and rounds a scale above 28;
-    /// - for an applied record, under dispute or not, an amount that is not
-    ///   greater than zero, or whose scale is above four; and for a rejected
-    ///   record, an amount that is not zero.
+    /// - an amount that is not greater than zero, or whose scale is above
+    ///   four, which no withdrawal has.
     ///
     /// A corruption that leaves bytes that this accepts, such as another
     /// amount greater than zero, goes unnoticed: the layout holds no checksum.
-    fn from_bytes(bytes: [u8; RECORD_LEN]) -> Option<Record> {
-        let [client_low, client_high, amount_bytes @ .., kind, status] = bytes;
-        let kind = Kind::from_byte(kind)?;
-        let status = Status::from_byte(status)?;
-        let amount = Decimal::deserialize(amount_bytes);
-        if amount.serialize() != amount_bytes {
-            return None;
-        }
-        let allowed = match status {
-            Status::Applied | Status::UnderDispute => {
-                amount > Decimal::ZERO && amount.scale() <= AMOUNT_MAX_SCALE
-            }
-            Status::Rejected => amount.is_zero(),
+    fn from_bytes(bytes: [u8; RECORD_LEN]) -> Option<Withdrawal> {
+        let [client_low, client_high, amount_bytes @ .., flag] = bytes;
+        let under_dispute = match flag {
+            0 => false,
+            1 => true,
+            _ => return None,
         };
-        allowed.then_some(Record {
+        let amount = Decimal::deserialize(amount_bytes);
+        let valid = amount.serialize() == amount_bytes
+            && amount > Decimal::ZERO
+            && amount.scale() <= AMOUNT_MAX_SCALE;
+        valid.then_some(Withdrawal {
             client: u16::from_le_bytes([client_low, client_high]),
             amount,
-            kind,
-            status,
+            under_dispute,
         })
     }
 }
 
-/// Why the history store failed.
+/// Why a history store failed.
 #[derive(Debug)]
 pub enum HistoryError {
     /// The store could not be created: its file, its database or its first
@@ -229,11 +162,14 @@ pub enum HistoryError {
     Read(redb::Error),
     /// A record could not be written, or a commit failed.
     Write(redb::Error),
-    /// The bytes under the transaction ID are not those of a record.
+    /// The bytes under the transaction ID are not those of a withdrawal.
     Corrupt(u32),
-    /// The flag of the transaction ID was to be set, but it holds no applied
-    /// record.
-    NotApplied(u32),
+    /// A withdrawal was to be inserted under the transaction ID, which
+    /// already holds one.
+    Duplicate(u32),
+    /// The flag of the withdrawal under the transaction ID was to be set,
+    /// but the ID holds none.
+    Missing(u32),
     /// An earlier failure to commit left the store without a write
     /// transaction.
     Unusable,
@@ -272,9 +208,13 @@ impl fmt::Display for HistoryError {
                 f,
                 "the transaction history holds a corrupt record for transaction {tx}"
             ),
-            HistoryError::NotApplied(tx) => write!(
+            HistoryError::Duplicate(tx) => write!(
                 f,
-                "the transaction history holds no applied record for transaction {tx}"
+                "the transaction history already holds a withdrawal for transaction {tx}"
+            ),
+            HistoryError::Missing(tx) => write!(
+                f,
+                "the transaction history holds no withdrawal for transaction {tx}"
             ),
             HistoryError::Unusable => write!(
                 f,
@@ -284,9 +224,9 @@ impl fmt::Display for HistoryError {
     }
 }
 
-/// The history store: a `redb` database with one table, which maps each
-/// transaction ID to its record, and one write transaction that the store
-/// keeps open across its operations.
+/// A history store: a `redb` database with one table, which maps the
+/// transaction ID of each withdrawal to its record, and one write
+/// transaction that the store keeps open across its operations.
 ///
 /// Every insert and flag change counts; after each [`HistorySettings::batch`]
 /// of them, the store commits the write transaction and begins the next one.
@@ -294,6 +234,9 @@ impl fmt::Display for HistoryError {
 /// out the bookkeeping that `redb` keeps in memory for the non-durable ones.
 /// [`HistoryStore::close`] aborts the open transaction: nothing of the run is
 /// meant to outlive it.
+///
+/// The store is `Send`, as the database and its write transaction are: it is
+/// created on one thread and used on the worker thread of its shard.
 pub struct HistoryStore {
     /// The open write transaction, or `None` after a failure to commit.
     ///
@@ -344,7 +287,7 @@ impl HistoryStore {
         let transaction = begin(&database).map_err(HistoryError::create)?;
         // Opening the table in a write transaction creates it.
         transaction
-            .open_table(TRANSACTIONS)
+            .open_table(WITHDRAWALS)
             .map_err(HistoryError::create)?;
         Ok(HistoryStore {
             transaction: Some(transaction),
@@ -355,73 +298,76 @@ impl HistoryStore {
         })
     }
 
-    /// The record under the transaction ID `tx`, or `None`.
+    /// The withdrawal under the transaction ID `tx`, or `None`.
     ///
     /// It sees every insert and flag change made before it, committed or
     /// not.
-    pub fn lookup(&self, tx: u32) -> Result<Option<Record>, HistoryError> {
+    pub fn lookup(&self, tx: u32) -> Result<Option<Withdrawal>, HistoryError> {
         let table = self
             .transaction()?
-            .open_table(TRANSACTIONS)
+            .open_table(WITHDRAWALS)
             .map_err(HistoryError::read)?;
         let bytes = table
             .get(tx)
             .map_err(HistoryError::read)?
             .map(|value| value.value());
         bytes
-            .map(|bytes| Record::from_bytes(bytes).ok_or(HistoryError::Corrupt(tx)))
+            .map(|bytes| Withdrawal::from_bytes(bytes).ok_or(HistoryError::Corrupt(tx)))
             .transpose()
     }
 
-    /// Inserts `record` under the transaction ID `tx`, if no record is there
-    /// yet, and says whether it did; a record already there stays as it was.
-    pub fn insert(&mut self, tx: u32, record: Record) -> Result<bool, HistoryError> {
+    /// Inserts `withdrawal` under the transaction ID `tx`, with one search
+    /// of the table.
+    ///
+    /// If the ID already holds a withdrawal, `redb`'s insert gives it back:
+    /// the store puts it back, and gives [`HistoryError::Duplicate`]. The
+    /// engine inserts only under a transaction ID that is new, so that would
+    /// show a fault of the engine, which stops the run rather than replace a
+    /// withdrawal.
+    pub fn insert(&mut self, tx: u32, withdrawal: Withdrawal) -> Result<(), HistoryError> {
         {
             let mut table = self
                 .transaction()?
-                .open_table(TRANSACTIONS)
+                .open_table(WITHDRAWALS)
                 .map_err(HistoryError::read)?;
-            if table.get(tx).map_err(HistoryError::read)?.is_some() {
-                return Ok(false);
+            let replaced = table
+                .insert(tx, withdrawal.to_bytes())
+                .map_err(HistoryError::write)?
+                .map(|value| value.value());
+            if let Some(bytes) = replaced {
+                table.insert(tx, bytes).map_err(HistoryError::write)?;
+                return Err(HistoryError::Duplicate(tx));
             }
-            table
-                .insert(tx, record.to_bytes())
-                .map_err(HistoryError::write)?;
         }
-        self.count_change()?;
-        Ok(true)
+        self.count_change()
     }
 
-    /// Sets the under-dispute flag of the applied record under the
-    /// transaction ID `tx`, if `yes`, and clears it otherwise.
+    /// Sets the under-dispute flag of the withdrawal under the transaction
+    /// ID `tx`, if `yes`, and clears it otherwise.
     ///
-    /// For no record, or a rejected one, it changes nothing, and gives
-    /// [`HistoryError::NotApplied`]: the engine checks a record before it
+    /// For no withdrawal, it changes nothing, and gives
+    /// [`HistoryError::Missing`]: the engine looks a withdrawal up before it
     /// sets its flag, so that would show a fault of the engine.
     pub fn set_under_dispute(&mut self, tx: u32, yes: bool) -> Result<(), HistoryError> {
         {
             let mut table = self
                 .transaction()?
-                .open_table(TRANSACTIONS)
+                .open_table(WITHDRAWALS)
                 .map_err(HistoryError::read)?;
             let bytes = table
                 .get(tx)
                 .map_err(HistoryError::read)?
                 .map(|value| value.value());
-            let record = match bytes {
-                Some(bytes) => Record::from_bytes(bytes).ok_or(HistoryError::Corrupt(tx))?,
-                None => return Err(HistoryError::NotApplied(tx)),
+            let withdrawal = match bytes {
+                Some(bytes) => Withdrawal::from_bytes(bytes).ok_or(HistoryError::Corrupt(tx))?,
+                None => return Err(HistoryError::Missing(tx)),
             };
-            if record.status == Status::Rejected {
-                return Err(HistoryError::NotApplied(tx));
-            }
-            let status = if yes {
-                Status::UnderDispute
-            } else {
-                Status::Applied
+            let changed = Withdrawal {
+                under_dispute: yes,
+                ..withdrawal
             };
             table
-                .insert(tx, Record { status, ..record }.to_bytes())
+                .insert(tx, changed.to_bytes())
                 .map_err(HistoryError::write)?;
         }
         self.count_change()
@@ -487,22 +433,22 @@ fn begin(database: &Database) -> Result<WriteTransaction, redb::Error> {
     Ok(transaction)
 }
 
-/// The unit tests of the history store, and the failing backend that the
-/// tests of the engine use too.
+/// The unit tests of the history store, and what the tests of the engine,
+/// of the shards and of the crate root take from them: the failing backend,
+/// the settings and the store in memory.
 #[cfg(test)]
 pub(crate) mod tests {
     use std::io;
     use std::num::NonZeroU64;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
 
     use redb::backends::InMemoryBackend;
     use redb::{BackendError, StorageBackend};
     use rust_decimal::Decimal;
 
-    use super::{
-        HistoryError, HistorySettings, HistoryStore, Kind, RECORD_LEN, Record, Status, TRANSACTIONS,
-    };
+    use super::{HistoryError, HistorySettings, HistoryStore, RECORD_LEN, WITHDRAWALS, Withdrawal};
 
     /// A storage backend that behaves as `redb`'s in-memory backend until it
     /// has written its budget of bytes, and fails every write after that.
@@ -566,7 +512,7 @@ pub(crate) mod tests {
     /// Settings with a small cache, and the given batch and durable commits.
     pub(crate) fn settings(batch: u64, durable_every: u64) -> HistorySettings {
         HistorySettings {
-            cache_bytes: 16 * 1024 * 1024,
+            cache_bytes: 1024 * 1024,
             batch: NonZeroU64::new(batch).unwrap(),
             durable_every: NonZeroU64::new(durable_every).unwrap(),
         }
@@ -582,30 +528,19 @@ pub(crate) mod tests {
         text.parse().unwrap()
     }
 
-    /// An applied record.
-    fn applied(client: u16, amount: Decimal, kind: Kind) -> Record {
-        Record {
+    /// A withdrawal not under dispute.
+    fn withdrawal(client: u16, amount: Decimal) -> Withdrawal {
+        Withdrawal {
             client,
             amount,
-            kind,
-            status: Status::Applied,
-        }
-    }
-
-    /// A rejected record.
-    fn rejected(client: u16, kind: Kind) -> Record {
-        Record {
-            client,
-            amount: Decimal::ZERO,
-            kind,
-            status: Status::Rejected,
+            under_dispute: false,
         }
     }
 
     /// Writes `bytes` into the table under `tx`, bypassing the store's checks.
     fn write_raw(store: &HistoryStore, tx: u32, bytes: [u8; RECORD_LEN]) {
         let transaction = store.transaction.as_ref().unwrap();
-        let mut table = transaction.open_table(TRANSACTIONS).unwrap();
+        let mut table = transaction.open_table(WITHDRAWALS).unwrap();
         table.insert(tx, bytes).unwrap();
     }
 
@@ -613,100 +548,73 @@ pub(crate) mod tests {
     /// durable commit every second batch: inserts, lookups, flag changes,
     /// commits, and records that cannot be read back.
     #[test]
-    fn the_operations_keep_and_give_back_records() {
+    fn the_operations_keep_and_give_back_withdrawals() {
         let mut store = store(1_000, 2);
 
-        // Two applied records; each insert says that it inserted.
-        let deposit = applied(7, dec("1.2345"), Kind::Deposit);
-        let withdrawal = applied(7, dec("0.0001"), Kind::Withdrawal);
-        assert!(store.insert(1, deposit).unwrap());
-        assert!(store.insert(2, withdrawal).unwrap());
+        // Two withdrawals of client 7.
+        let first = withdrawal(7, dec("1.2345"));
+        let second = withdrawal(7, dec("0.0001"));
+        store.insert(1, first).unwrap();
+        store.insert(2, second).unwrap();
 
-        // A record already under the ID stays as it was.
-        assert!(
-            !store
-                .insert(1, applied(8, dec("99"), Kind::Deposit))
-                .unwrap()
-        );
-        assert_eq!(store.lookup(1).unwrap(), Some(deposit));
+        // A second insert under an ID is refused, and the withdrawal already
+        // there stays as it was.
+        assert!(matches!(
+            store.insert(1, withdrawal(8, dec("99"))),
+            Err(HistoryError::Duplicate(1))
+        ));
+        assert_eq!(store.lookup(1).unwrap(), Some(first));
 
         // The flag, set and cleared.
         store.set_under_dispute(2, true).unwrap();
-        let disputed = Record {
-            status: Status::UnderDispute,
-            ..withdrawal
+        let disputed = Withdrawal {
+            under_dispute: true,
+            ..second
         };
         assert_eq!(store.lookup(2).unwrap(), Some(disputed));
         store.set_under_dispute(2, false).unwrap();
-        assert_eq!(store.lookup(2).unwrap(), Some(withdrawal));
+        assert_eq!(store.lookup(2).unwrap(), Some(second));
 
-        // An ID that was never inserted.
+        // An ID that was never inserted: no withdrawal, and no flag.
+        assert_eq!(store.lookup(3).unwrap(), None);
+        assert!(matches!(
+            store.set_under_dispute(3, true),
+            Err(HistoryError::Missing(3))
+        ));
         assert_eq!(store.lookup(3).unwrap(), None);
 
-        // A rejected record: its flag cannot be set.
-        assert!(store.insert(30_000, rejected(9, Kind::Withdrawal)).unwrap());
-        assert_eq!(
-            store.lookup(30_000).unwrap(),
-            Some(rejected(9, Kind::Withdrawal))
-        );
-        assert!(matches!(
-            store.set_under_dispute(30_000, true),
-            Err(HistoryError::NotApplied(30_000))
-        ));
-        assert_eq!(
-            store.lookup(30_000).unwrap(),
-            Some(rejected(9, Kind::Withdrawal))
-        );
-
-        // Ten batches committed, the fifth and the tenth durably.
+        // Ten batches committed, every second one durably.
         for tx in 3..=10_002u32 {
             let amount = match tx {
                 3 => dec("0.0001"),
                 10_002 => Decimal::MAX,
                 _ => Decimal::new(i64::from(tx), 2),
             };
-            assert!(
-                store
-                    .insert(tx, applied(1_000, amount, Kind::Deposit))
-                    .unwrap()
-            );
+            store.insert(tx, withdrawal(1_000, amount)).unwrap();
         }
-        assert_eq!(store.changes, 10_005);
+        assert_eq!(store.changes, 10_004);
         assert_eq!(store.commits, 10);
-        assert_eq!(store.lookup(1).unwrap(), Some(deposit));
-        assert_eq!(store.lookup(2).unwrap(), Some(withdrawal));
+        assert_eq!(store.lookup(1).unwrap(), Some(first));
+        assert_eq!(store.lookup(2).unwrap(), Some(second));
         assert_eq!(
             store.lookup(3).unwrap(),
-            Some(applied(1_000, dec("0.0001"), Kind::Deposit))
+            Some(withdrawal(1_000, dec("0.0001")))
         );
         assert_eq!(
             store.lookup(10_002).unwrap(),
-            Some(applied(1_000, Decimal::MAX, Kind::Deposit))
+            Some(withdrawal(1_000, Decimal::MAX))
         );
 
-        // Values that are not those of a record.
-        let valid = applied(1, dec("1"), Kind::Deposit).to_bytes();
-        let mut bad_kind = valid;
-        bad_kind[18] = 2;
-        let mut bad_status = valid;
-        bad_status[19] = 3;
-        let mut unused_flag_bit = valid;
+        // Values that are not those of a withdrawal.
+        let mut bad_flag = withdrawal(1, dec("1")).to_bytes();
+        bad_flag[18] = 2;
+        let mut unused_flag_bit = withdrawal(1, dec("1")).to_bytes();
         unused_flag_bit[2] |= 1;
-        let zero = applied(1, Decimal::ZERO, Kind::Deposit).to_bytes();
-        let five_places = applied(1, dec("0.00001"), Kind::Deposit).to_bytes();
-        let rejected_with_amount = Record {
-            amount: dec("1"),
-            ..rejected(1, Kind::Withdrawal)
-        }
-        .to_bytes();
-        for (tx, bytes) in (20_000..).zip([
-            bad_kind,
-            bad_status,
-            unused_flag_bit,
-            zero,
-            five_places,
-            rejected_with_amount,
-        ]) {
+        let zero = withdrawal(1, Decimal::ZERO).to_bytes();
+        let five_places = withdrawal(1, dec("0.00001")).to_bytes();
+        let negative = withdrawal(1, dec("-1")).to_bytes();
+        for (tx, bytes) in (20_000..).zip([bad_flag, unused_flag_bit, zero, five_places, negative])
+        {
             write_raw(&store, tx, bytes);
             assert!(
                 matches!(store.lookup(tx), Err(HistoryError::Corrupt(id)) if id == tx),
@@ -725,7 +633,7 @@ pub(crate) mod tests {
         let mut store = HistoryStore::with_backend(backend, settings(1_000, 2)).unwrap();
         let mut failed_at = None;
         for tx in 0..100_000u32 {
-            if let Err(error) = store.insert(tx, applied(1, dec("1.5"), Kind::Deposit)) {
+            if let Err(error) = store.insert(tx, withdrawal(1, dec("1.5"))) {
                 assert!(matches!(error, HistoryError::Write(_)), "{error}");
                 failed_at = Some(tx);
                 break;
@@ -735,7 +643,7 @@ pub(crate) mod tests {
         assert!(failed_at < 99_999);
         assert!(matches!(store.lookup(0), Err(HistoryError::Unusable)));
         assert!(matches!(
-            store.insert(failed_at + 1, applied(1, dec("1.5"), Kind::Deposit)),
+            store.insert(failed_at + 1, withdrawal(1, dec("1.5"))),
             Err(HistoryError::Unusable)
         ));
         assert!(matches!(
@@ -753,95 +661,93 @@ pub(crate) mod tests {
         assert!(matches!(result, Err(HistoryError::Create(_))), "{result:?}");
     }
 
-    /// Each type and status survives `to_bytes` and `from_bytes`, with the
+    /// Each value of the flag survives `to_bytes` and `from_bytes`, with the
     /// layout that the record's documentation gives.
     #[test]
-    fn records_survive_their_bytes() {
-        for kind in [Kind::Deposit, Kind::Withdrawal] {
-            for status in [Status::Applied, Status::UnderDispute] {
-                for amount in ["0.0001", "1", "12.34", "79228162514264337593543950335"] {
-                    let record = Record {
-                        client: 65_535,
+    fn withdrawals_survive_their_bytes() {
+        for under_dispute in [false, true] {
+            for amount in ["0.0001", "1", "12.34", "79228162514264337593543950335"] {
+                for client in [0, 7, 65_535] {
+                    let withdrawal = Withdrawal {
+                        client,
                         amount: dec(amount),
-                        kind,
-                        status,
+                        under_dispute,
                     };
-                    assert_eq!(Record::from_bytes(record.to_bytes()), Some(record));
+                    assert_eq!(
+                        Withdrawal::from_bytes(withdrawal.to_bytes()),
+                        Some(withdrawal)
+                    );
                 }
             }
-            let record = rejected(0, kind);
-            assert_eq!(Record::from_bytes(record.to_bytes()), Some(record));
         }
-        let bytes = applied(0x0102, dec("1.5"), Kind::Withdrawal).to_bytes();
+        let bytes = withdrawal(0x0102, dec("1.5")).to_bytes();
         assert_eq!(bytes[..2], [0x02, 0x01]);
         assert_eq!(bytes[2..18], dec("1.5").serialize());
-        assert_eq!(bytes[18..], [1, 0]);
-        let bytes = Record {
-            status: Status::UnderDispute,
-            ..rejected(0, Kind::Deposit)
+        assert_eq!(bytes[18], 0);
+        let disputed = Withdrawal {
+            under_dispute: true,
+            ..withdrawal(0, dec("1.5"))
         };
-        assert_eq!(bytes.to_bytes()[18..], [0, 1]);
-        assert_eq!(rejected(0, Kind::Deposit).to_bytes()[19], 2);
+        assert_eq!(disputed.to_bytes()[18], 1);
     }
 
     /// Each kind of value that `from_bytes` refuses.
     #[test]
     fn corrupt_records_are_refused() {
-        let valid = applied(1, dec("2.5"), Kind::Deposit).to_bytes();
-        for kind_byte in 2..=u8::MAX {
+        let valid = withdrawal(1, dec("2.5")).to_bytes();
+        for flag in 2..=u8::MAX {
             let mut bytes = valid;
-            bytes[18] = kind_byte;
-            assert_eq!(Record::from_bytes(bytes), None, "type {kind_byte}");
+            bytes[18] = flag;
+            assert_eq!(Withdrawal::from_bytes(bytes), None, "flag {flag}");
         }
-        for status_byte in 3..=u8::MAX {
-            let mut bytes = valid;
-            bytes[19] = status_byte;
-            assert_eq!(Record::from_bytes(bytes), None, "status {status_byte}");
-        }
-        // The flags: bytes 2 to 5, a little-endian u32 whose bits 16 to 23
-        // hold the scale and bit 31 the sign; every other bit is unused.
+        // The flags of the amount: bytes 2 to 5, a little-endian u32 whose
+        // bits 16 to 23 hold the scale and bit 31 the sign; every other bit
+        // is unused.
         for (byte, bit) in [(2, 0), (2, 7), (3, 0), (3, 7), (5, 0), (5, 6)] {
             let mut bytes = valid;
             bytes[byte] |= 1 << bit;
-            assert_eq!(Record::from_bytes(bytes), None, "byte {byte}, bit {bit}");
+            assert_eq!(
+                Withdrawal::from_bytes(bytes),
+                None,
+                "byte {byte}, bit {bit}"
+            );
         }
         // A scale above 28, which `deserialize` rounds.
         let mut bytes = valid;
         bytes[4] = 29;
-        assert_eq!(Record::from_bytes(bytes), None);
-        // Amounts that the status does not allow.
-        for amount in ["0", "-1", "0.00001", "1.00000"] {
-            for status in [Status::Applied, Status::UnderDispute] {
-                let record = Record {
-                    status,
-                    ..applied(1, dec(amount), Kind::Withdrawal)
+        assert_eq!(Withdrawal::from_bytes(bytes), None);
+        // Amounts that no withdrawal has, whatever the flag.
+        for amount in ["0", "-1", "-0.0001", "0.00001", "1.00000"] {
+            for under_dispute in [false, true] {
+                let withdrawal = Withdrawal {
+                    under_dispute,
+                    ..withdrawal(1, dec(amount))
                 };
-                assert_eq!(Record::from_bytes(record.to_bytes()), None, "{amount}");
+                assert_eq!(
+                    Withdrawal::from_bytes(withdrawal.to_bytes()),
+                    None,
+                    "{amount}"
+                );
             }
-        }
-        for amount in ["1", "0.0001", "-1"] {
-            let record = Record {
-                amount: dec(amount),
-                ..rejected(1, Kind::Deposit)
-            };
-            assert_eq!(Record::from_bytes(record.to_bytes()), None, "{amount}");
         }
     }
 
-    /// The flag of no record, or of a rejected one, cannot be set or
-    /// cleared.
+    /// A refused insert and a missing withdrawal change nothing, and count
+    /// no change.
     #[test]
-    fn only_an_applied_record_has_a_flag() {
+    fn refused_operations_change_nothing() {
         let mut store = store(1_000, 2);
+        store.insert(5, withdrawal(1, dec("3"))).unwrap();
         assert!(matches!(
-            store.set_under_dispute(5, true),
-            Err(HistoryError::NotApplied(5))
+            store.insert(5, withdrawal(2, dec("4"))),
+            Err(HistoryError::Duplicate(5))
         ));
-        store.insert(5, rejected(1, Kind::Deposit)).unwrap();
         assert!(matches!(
-            store.set_under_dispute(5, false),
-            Err(HistoryError::NotApplied(5))
+            store.set_under_dispute(6, false),
+            Err(HistoryError::Missing(6))
         ));
+        assert_eq!(store.lookup(5).unwrap(), Some(withdrawal(1, dec("3"))));
+        assert_eq!(store.lookup(6).unwrap(), None);
         assert_eq!(store.changes, 1);
     }
 
@@ -858,8 +764,12 @@ pub(crate) mod tests {
             "the transaction history holds a corrupt record for transaction 7"
         );
         assert_eq!(
-            HistoryError::NotApplied(7).to_string(),
-            "the transaction history holds no applied record for transaction 7"
+            HistoryError::Duplicate(7).to_string(),
+            "the transaction history already holds a withdrawal for transaction 7"
+        );
+        assert_eq!(
+            HistoryError::Missing(7).to_string(),
+            "the transaction history holds no withdrawal for transaction 7"
         );
         assert_eq!(
             HistoryError::Unusable.to_string(),
@@ -871,8 +781,29 @@ pub(crate) mod tests {
     #[test]
     fn the_default_settings_are_the_starting_constants() {
         let settings = HistorySettings::default();
-        assert_eq!(settings.cache_bytes, 256 * 1024 * 1024);
+        assert_eq!(settings.cache_bytes, 8 * 1024 * 1024);
         assert_eq!(settings.batch.get(), 1_000_000);
         assert_eq!(settings.durable_every.get(), 1);
+    }
+
+    /// A store can be handed to another thread, as the crate root hands one
+    /// to the worker of each shard.
+    #[test]
+    fn a_store_can_move_to_another_thread() {
+        let mut store = store(1_000, 2);
+        store.insert(1, withdrawal(3, dec("2"))).unwrap();
+        let store = thread::spawn(move || {
+            store.set_under_dispute(1, true).unwrap();
+            store
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            store.lookup(1).unwrap(),
+            Some(Withdrawal {
+                under_dispute: true,
+                ..withdrawal(3, dec("2"))
+            })
+        );
     }
 }

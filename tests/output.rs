@@ -1,5 +1,6 @@
 //! System tests of the output: the accounts that a run writes, and what a
-//! stopped run writes.
+//! stopped run writes. The run that its history stops part-way, which needs
+//! a large input, is in `stress.rs`.
 
 mod common;
 
@@ -68,43 +69,25 @@ mod linux {
     use std::fs::OpenOptions;
 
     use super::{ONE_DEPOSIT, assert_stopped};
-    use crate::common::{
-        accounts, engine, engine_after, expected, file_size_limit, generate, run, spawn,
-    };
+    use crate::common::{accounts, engine, engine_after, expected, file_size_limit, run};
 
-    /// 64 MiB, in bytes: the size past which the tests below let the engine
-    /// write no file.
-    const SIXTY_FOUR_MIB: u64 = 64 * 1024 * 1024;
-
-    /// The limit leaves room for the transaction history at the start of
-    /// a run.
+    /// A file size limit of 1 MiB, which bounds each file on its own, leaves
+    /// room for the history stores of all the shards at the start of a run.
     #[test]
-    fn a_file_size_limit_of_64_mib_leaves_room_for_the_history() {
-        let limit = file_size_limit(SIXTY_FOUR_MIB).unwrap();
-        assert_eq!(limit, "ulimit -f 131072 && trap '' XFSZ");
-        let ran = run(engine_after(&limit).arg("-"), ONE_DEPOSIT).unwrap();
+    fn a_file_size_limit_of_1_mib_leaves_room_for_the_history() {
+        let limit = file_size_limit(1024 * 1024).unwrap();
+        assert_eq!(limit, "ulimit -f 2048 && trap '' XFSZ");
+        let ran = run(
+            engine_after(&limit).arg("-"),
+            b"type, client, tx, amount\ndeposit, 1, 1, 1.0\nwithdrawal, 1, 2, 0.5\n",
+        )
+        .unwrap();
         assert!(ran.status.success(), "{ran:?}");
+        assert_eq!(ran.stderr, "", "{ran:?}");
         assert_eq!(
             accounts(&ran.stdout).unwrap(),
-            expected(&[(1, "1", "0", "1", false)]).unwrap()
+            expected(&[(1, "0.5", "0", "0.5", false)]).unwrap()
         );
-    }
-
-    /// A history that cannot grow past the limit stops the run part-way.
-    #[test]
-    #[ignore = "cargo test --release -- --ignored --test-threads=1"]
-    fn a_history_that_cannot_grow_stops_the_run_part_way() {
-        if cfg!(debug_assertions) {
-            panic!("run on the release build: cargo test --release -- --ignored --test-threads=1");
-        }
-        let limit = file_size_limit(SIXTY_FOUR_MIB).unwrap();
-        let running = spawn(engine_after(&limit).arg("-"), |pipe| {
-            generate(5_000_000, pipe)
-        })
-        .unwrap();
-        let ran = running.wait().unwrap();
-        assert_stopped(&ran, "cannot write the transaction history: ");
-        assert!(ran.stderr.ends_with("(os error 27)\n"), "{ran:?}");
     }
 
     /// Standard output that cannot be written stops the run.
