@@ -8,13 +8,25 @@
 //! that fails, or a malformed row. A malformed row is reported with the first
 //! [`Condition`] that it meets, in the order in which the conditions are
 //! declared.
+//!
+//! A line may hold at most [`LINE_LIMIT`] bytes, and `Rows` reads no more of
+//! a line than the byte past them: a line of any length, even one that never
+//! ends, takes no more memory than that.
 
 use std::borrow::Cow;
 use std::fmt;
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, Read};
 use std::str::FromStr;
 
 use rust_decimal::Decimal;
+
+/// The most bytes that a line of the input may hold, the header row's
+/// included, not counting the line break that ends it.
+pub const LINE_LIMIT: usize = 1024;
+
+/// The most bytes of a line that `Rows` reads at once: one past
+/// [`LINE_LIMIT`], the byte that shows a line to be too long.
+const READ_LIMIT: u64 = LINE_LIMIT as u64 + 1;
 
 /// The names of the fields of the header row, in their order.
 const HEADER: [&str; 4] = ["type", "client", "tx", "amount"];
@@ -79,6 +91,8 @@ pub struct Row {
 /// that meets several conditions is reported with the first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Condition {
+    /// The line holds more than [`LINE_LIMIT`] bytes.
+    TooLong,
     /// The line is empty, or holds only spaces and tabs.
     Blank,
     /// A field starts with a double quote, and no double quote ends its
@@ -102,25 +116,34 @@ pub enum Condition {
 impl fmt::Display for Condition {
     /// Writes the condition as the reason of a stopped run gives it.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Condition::Blank => "the line is blank",
-            Condition::Quote => {
+        match self {
+            Condition::TooLong => write!(
+                f,
+                "it holds more than {LINE_LIMIT} bytes, the most that a line may hold"
+            ),
+            Condition::Blank => f.write_str("the line is blank"),
+            Condition::Quote => f.write_str(
                 "a field that starts with a double quote has no double quote that ends its \
-                 value, or more than whitespace after the one that does"
+                 value, or more than whitespace after the one that does",
+            ),
+            Condition::FieldCount => {
+                f.write_str("it has fewer than three fields or more than four")
             }
-            Condition::FieldCount => "it has fewer than three fields or more than four",
-            Condition::Type => "its type is not deposit, withdrawal, dispute, resolve or chargeback",
-            Condition::Client => {
-                "its client ID is not an integer from 0 to 65535 written in decimal digits"
+            Condition::Type => {
+                f.write_str("its type is not deposit, withdrawal, dispute, resolve or chargeback")
             }
-            Condition::Tx => {
-                "its transaction ID is not an integer from 0 to 4294967295 written in decimal digits"
-            }
-            Condition::Amount => {
+            Condition::Client => f.write_str(
+                "its client ID is not an integer from 0 to 65535 written in decimal digits",
+            ),
+            Condition::Tx => f.write_str(
+                "its transaction ID is not an integer from 0 to 4294967295 written in decimal \
+                 digits",
+            ),
+            Condition::Amount => f.write_str(
                 "its amount is not a number greater than zero with at most four places past the \
-                 decimal point"
-            }
-        })
+                 decimal point",
+            ),
+        }
     }
 }
 
@@ -129,6 +152,9 @@ impl fmt::Display for Condition {
 pub enum InputError {
     /// Reading the input failed, with the operating system's reason.
     Read(io::Error),
+    /// The first line of the input holds more than [`LINE_LIMIT`] bytes, so
+    /// it is not the header row, whatever they are.
+    HeaderTooLong,
     /// The input does not start with the header row: its first line is not
     /// the header row, or it has no first line.
     Header,
@@ -141,6 +167,16 @@ pub enum InputError {
     },
 }
 
+/// How much of a line [`Rows`] has read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Line {
+    /// The whole line, which holds at most [`LINE_LIMIT`] bytes.
+    Whole,
+    /// The first [`LINE_LIMIT`] bytes of the line and the byte after them,
+    /// which make it too long; the rest of the line is not read.
+    TooLong,
+}
+
 /// The rows of an input, read a line at a time.
 ///
 /// `Rows` is an iterator: it gives each row after the header row, or the
@@ -151,7 +187,8 @@ pub struct Rows<R: BufRead> {
     input: R,
     /// The line number of the last line read.
     line: u64,
-    /// The bytes of the last line read, kept to read the next one into.
+    /// The bytes of the last line read, without its line break, kept to read
+    /// the next one into: never more than [`LINE_LIMIT`] plus one.
     buffer: Vec<u8>,
     /// Whether the input has ended, or an error has stopped the reading.
     done: bool,
@@ -162,60 +199,105 @@ impl<R: BufRead> Rows<R> {
     ///
     /// Whitespace and double quotes around the names of the header row are
     /// accepted, as around any field, and nothing else: no other name, order
-    /// or number of names. An empty input has no header row either.
+    /// or number of names. An empty input has no header row either, nor has
+    /// one whose first line holds more than [`LINE_LIMIT`] bytes, which is
+    /// reported as such.
     pub fn new(input: R) -> Result<Rows<R>, InputError> {
         let mut rows = Rows {
             input,
             line: 0,
-            buffer: Vec::new(),
+            buffer: Vec::with_capacity(LINE_LIMIT + 1),
             done: false,
         };
-        if !rows.read_line().map_err(InputError::Read)? {
-            return Err(InputError::Header);
+        match rows.read_line().map_err(InputError::Read)? {
+            None => Err(InputError::Header),
+            Some(Line::TooLong) => Err(InputError::HeaderTooLong),
+            Some(Line::Whole) => match fields(&rows.text()) {
+                Ok(names) if names == HEADER => Ok(rows),
+                _ => Err(InputError::Header),
+            },
         }
-        if !fields(&rows.text()).is_ok_and(|names| names == HEADER) {
-            return Err(InputError::Header);
-        }
-        Ok(rows)
     }
 
-    /// Reads the next line into the buffer, and numbers it: `false` at the
-    /// end of the input.
+    /// Reads the next line into the buffer, without its line break, and
+    /// numbers it: `None` at the end of the input.
     ///
     /// A line runs up to and with the next line feed; the last line of the
-    /// input may end with no line feed.
-    fn read_line(&mut self) -> io::Result<bool> {
+    /// input may end with no line feed. The line feed that ends a line is
+    /// removed, and a carriage return just before it too; a carriage return
+    /// anywhere else stays in the line, and the field that holds it cannot be
+    /// read.
+    ///
+    /// No more than [`READ_LIMIT`] bytes of a line are read, through
+    /// `Read::take`: if they hold no line feed, the line is too long, and
+    /// the rest of it is left unread. There is one exception: when the last
+    /// of them is a carriage return, and the next byte of the input, which
+    /// `fill_buf` shows without reading it, is a line feed, the two are the
+    /// line break of a line of exactly [`LINE_LIMIT`] bytes, which is whole.
+    fn read_line(&mut self) -> io::Result<Option<Line>> {
         self.buffer.clear();
-        if self.input.read_until(b'\n', &mut self.buffer)? == 0 {
-            return Ok(false);
+        let read = self
+            .input
+            .by_ref()
+            .take(READ_LIMIT)
+            .read_until(b'\n', &mut self.buffer)?;
+        if read == 0 {
+            return Ok(None);
         }
         self.line = self.line.saturating_add(1);
-        Ok(true)
+        if self.buffer.last() == Some(&b'\n') {
+            self.buffer.pop();
+            if self.buffer.last() == Some(&b'\r') {
+                self.buffer.pop();
+            }
+            return Ok(Some(Line::Whole));
+        }
+        if self.buffer.len() <= LINE_LIMIT {
+            // The input ended before a line feed.
+            return Ok(Some(Line::Whole));
+        }
+        if self.buffer.last() == Some(&b'\r') && self.peek()? == Some(b'\n') {
+            self.input.consume(1);
+            self.buffer.pop();
+            return Ok(Some(Line::Whole));
+        }
+        Ok(Some(Line::TooLong))
     }
 
-    /// The text of the last line read, without its line break.
-    ///
-    /// The line feed that ends a line is removed, and a carriage return just
-    /// before it too; a carriage return anywhere else stays in the line, and
-    /// the field that holds it cannot be read. Each sequence of bytes that is
-    /// not UTF-8 is replaced with the character U+FFFD, which no type, ID or
-    /// amount holds.
-    fn text(&self) -> Cow<'_, str> {
-        let mut bytes = self.buffer.as_slice();
-        if let Some(without_feed) = bytes.strip_suffix(b"\n") {
-            bytes = without_feed.strip_suffix(b"\r").unwrap_or(without_feed);
+    /// The next byte of the input, which is left unread: `None` at the end of
+    /// the input. A read that a signal interrupts is tried again, as
+    /// `read_until` does.
+    fn peek(&mut self) -> io::Result<Option<u8>> {
+        loop {
+            match self.input.fill_buf() {
+                Ok(bytes) => return Ok(bytes.first().copied()),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
         }
-        String::from_utf8_lossy(bytes)
+    }
+
+    /// The text of the last line read, which holds no line break.
+    ///
+    /// Each sequence of bytes that is not UTF-8 is replaced with the
+    /// character U+FFFD, which no type, ID or amount holds.
+    fn text(&self) -> Cow<'_, str> {
+        String::from_utf8_lossy(&self.buffer)
     }
 
     /// Reads the next line into a row: `None` at the end of the input.
+    ///
+    /// A line that is too long is malformed, and is not split into fields.
     fn next_row(&mut self) -> Result<Option<Row>, InputError> {
-        if !self.read_line().map_err(InputError::Read)? {
+        let Some(read) = self.read_line().map_err(InputError::Read)? else {
             return Ok(None);
-        }
+        };
         let line = self.line;
-        let text = self.text();
         let malformed = |condition| InputError::Malformed { line, condition };
+        if read == Line::TooLong {
+            return Err(malformed(Condition::TooLong));
+        }
+        let text = self.text();
         if is_blank(&text) {
             return Err(malformed(Condition::Blank));
         }
@@ -371,17 +453,41 @@ fn amount(field: &str) -> Option<Decimal> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{self, Read};
+    use std::collections::VecDeque;
+    use std::io::{self, BufReader, Read};
     use std::str::FromStr;
 
     use rust_decimal::Decimal;
 
     use super::{
-        Condition, InputError, InputRecord, Row, Rows, TransactionType, amount, fields, id,
+        Condition, InputError, InputRecord, LINE_LIMIT, Row, Rows, TransactionType, amount, fields,
+        id,
     };
 
     /// The header row, as most tests write it, with its line feed.
     const HEADER: &str = "type, client, tx, amount\n";
+
+    /// `text` followed by as many spaces as make it `len` bytes long.
+    fn padded(text: &str, len: usize) -> String {
+        format!("{text}{}", " ".repeat(len - text.len()))
+    }
+
+    /// An input that gives each of its parts in a read of its own: some
+    /// bytes, or an error.
+    struct Parts(VecDeque<io::Result<Vec<u8>>>);
+
+    impl Read for Parts {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.0.pop_front() {
+                None => Ok(0),
+                Some(Err(error)) => Err(error),
+                Some(Ok(bytes)) => {
+                    buf[..bytes.len()].copy_from_slice(&bytes);
+                    Ok(bytes.len())
+                }
+            }
+        }
+    }
 
     /// The values `fields` should give, as owned strings.
     fn strings(values: &[&str]) -> Vec<String> {
@@ -584,6 +690,11 @@ mod tests {
             ("deposit, x, -3, ten", Condition::Client),
             ("deposit, 1, -3, ten", Condition::Tx),
             ("transfer, x, -3, \"ten, 5", Condition::Quote),
+            ("", Condition::Blank),
+            (" \t", Condition::Blank),
+            (&padded("deposit, 1, 3, 1.0", 1_025), Condition::TooLong),
+            (&" ".repeat(1_025), Condition::TooLong),
+            (&padded("transfer, \"x", 1_025), Condition::TooLong),
         ] {
             assert_eq!(
                 malformed(&format!(
@@ -593,6 +704,126 @@ mod tests {
                 "{row:?}"
             );
         }
+    }
+
+    /// A header and a row of `LINE_LIMIT` bytes are read whole, whatever
+    /// ends them: a line feed, a carriage return and a line feed, or the
+    /// end of the input.
+    #[test]
+    fn lines_of_the_limit_are_read_whole() {
+        let header = padded("type, client, tx, amount", LINE_LIMIT);
+        let row = padded("deposit, 1, 1, 1.0", LINE_LIMIT);
+        for ending in ["\n", "\r\n"] {
+            let input = format!("{header}{ending}{row}{ending}deposit, 1, 2, 1.0{ending}");
+            let rows = read(input.as_bytes()).unwrap();
+            assert_eq!(
+                rows,
+                [
+                    Row {
+                        line: 2,
+                        record: deposit(1, 1, "1.0")
+                    },
+                    Row {
+                        line: 3,
+                        record: deposit(1, 2, "1.0")
+                    },
+                ],
+                "{ending:?}"
+            );
+        }
+        assert!(read(header.as_bytes()).unwrap().is_empty());
+        let rows = read(format!("{HEADER}{row}").as_bytes()).unwrap();
+        assert_eq!(
+            rows,
+            [Row {
+                line: 2,
+                record: deposit(1, 1, "1.0")
+            }]
+        );
+        // A carriage return before the line break is part of the line.
+        let row = padded("deposit, 1, 1, 1.0", LINE_LIMIT - 1);
+        assert_eq!(
+            malformed(&format!("{HEADER}{row}\r\r\n")),
+            (2, Condition::Amount)
+        );
+    }
+
+    /// A header and a row of one byte more are too long, whatever ends them,
+    /// and so is a line whose byte past the limit is a carriage return that
+    /// no line feed follows.
+    #[test]
+    fn lines_past_the_limit_are_too_long() {
+        let header = padded("type, client, tx, amount", LINE_LIMIT + 1);
+        let row = padded("deposit, 1, 1, 1.0", LINE_LIMIT + 1);
+        for ending in ["\n", "\r\n", ""] {
+            let input = format!("{header}{ending}deposit, 1, 1, 1.0\n");
+            let result = read(input.as_bytes());
+            assert!(
+                matches!(result, Err(InputError::HeaderTooLong)),
+                "{ending:?}: {result:?}"
+            );
+            let input = format!("{HEADER}{row}{ending}deposit, 1, 2, 1.0\n");
+            assert_eq!(malformed(&input), (2, Condition::TooLong), "{ending:?}");
+        }
+        let row = padded("deposit, 1, 1, 1.0", LINE_LIMIT);
+        for after in ["\r", "\rx\n", "\r\r\n", "\r \n"] {
+            let input = format!("{HEADER}{row}{after}");
+            assert_eq!(malformed(&input), (2, Condition::TooLong), "{after:?}");
+        }
+    }
+
+    /// A line that never ends is too long, and `Rows` reads no further than
+    /// the byte past the limit, of the line or of the input.
+    #[test]
+    fn a_line_is_read_no_further_than_the_byte_past_the_limit() {
+        let endless = BufReader::new(io::repeat(b' '));
+        assert!(matches!(Rows::new(endless), Err(InputError::HeaderTooLong)));
+
+        let endless = BufReader::new(HEADER.as_bytes().chain(io::repeat(b'a')));
+        let mut rows = Rows::new(endless).unwrap();
+        assert!(matches!(
+            rows.next(),
+            Some(Err(InputError::Malformed {
+                line: 2,
+                condition: Condition::TooLong
+            }))
+        ));
+        assert_eq!(rows.buffer.len(), LINE_LIMIT + 1);
+        assert!(rows.next().is_none());
+
+        let input = format!("{HEADER}{}\ndeposit, 1, 1, 1.0\n", "a".repeat(5_000));
+        let mut unread = input.as_bytes();
+        let mut rows = Rows::new(&mut unread).unwrap();
+        assert!(matches!(rows.next(), Some(Err(_))));
+        assert!(rows.next().is_none());
+        assert_eq!(unread.len(), input.len() - HEADER.len() - (LINE_LIMIT + 1));
+    }
+
+    /// The next byte after a carriage return at the limit is looked at
+    /// again when a signal interrupts the read, and a read that fails there
+    /// is reported.
+    #[test]
+    fn the_byte_after_a_carriage_return_at_the_limit_is_read_with_care() {
+        let row = padded("deposit, 1, 1, 1.0", LINE_LIMIT) + "\r";
+        let parts = |third: io::Error| {
+            BufReader::new(Parts(VecDeque::from([
+                Ok(HEADER.as_bytes().to_vec()),
+                Ok(row.as_bytes().to_vec()),
+                Err(third),
+                Ok(b"\ndeposit, 1, 2, 1.0\n".to_vec()),
+            ])))
+        };
+        let interrupted = io::Error::from(io::ErrorKind::Interrupted);
+        let rows: Vec<Row> = Rows::new(parts(interrupted))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].line, 3);
+
+        let mut rows = Rows::new(parts(io::Error::other("the disk is on fire"))).unwrap();
+        assert!(matches!(rows.next(), Some(Err(InputError::Read(_)))));
+        assert!(rows.next().is_none());
     }
 
     /// After a malformed row, and after the last row, `Rows` gives `None`,
@@ -767,6 +998,10 @@ mod tests {
     /// The messages of the conditions and the names of the types.
     #[test]
     fn conditions_and_types_display_as_reported() {
+        assert_eq!(
+            Condition::TooLong.to_string(),
+            "it holds more than 1024 bytes, the most that a line may hold"
+        );
         assert_eq!(Condition::Blank.to_string(), "the line is blank");
         assert_eq!(
             Condition::Quote.to_string(),

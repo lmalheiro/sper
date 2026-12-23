@@ -96,13 +96,11 @@ mod tests {
     /// plain decimal form, each with its own scale.
     #[test]
     fn each_account_gives_a_record() {
-        let deposited = |client, amount| Account::new(client).deposit(dec(amount)).unwrap();
+        let deposited = |client, amount| Account::new(client).deposit(dec(amount));
         let held = deposited(5, "2.5")
             .withdraw(dec("1.25"))
-            .unwrap()
-            .dispute(dec("1.25"))
-            .unwrap();
-        let locked = held.charge_back(dec("1.25")).unwrap();
+            .dispute(dec("1.25"));
+        let locked = held.charge_back(dec("1.25"));
         let accounts = vec![
             deposited(1, "10"),
             deposited(2, "0.5"),
@@ -165,8 +163,7 @@ mod tests {
     /// fails, are returned as errors.
     #[test]
     fn a_failing_output_gives_an_error() {
-        let accounts =
-            || (1..=1_000).map(|client| Account::new(client).deposit(dec("1.5")).unwrap());
+        let accounts = || (1..=1_000).map(|client| Account::new(client).deposit(dec("1.5")));
         for (budget, flush_fails, reason) in [
             (0, false, "the output is full"),
             (10, false, "the output is full"),

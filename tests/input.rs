@@ -1,6 +1,6 @@
 //! System tests of the input: the argument that names it, a file or
 //! standard input, its header row, and the rows that stop a run as
-//! malformed.
+//! malformed, those longer than a line may be included.
 
 mod common;
 
@@ -34,6 +34,14 @@ const ARGUMENTS: &str =
 
 /// The message of a run whose input does not start with the header row.
 const HEADER: &str = "the input does not start with the header row type, client, tx, amount\n";
+
+/// The condition of a line that holds more bytes than a line may.
+const TOO_LONG: &str = "it holds more than 1024 bytes, the most that a line may hold";
+
+/// `text` followed by as many spaces as make it `len` bytes long.
+fn padded(text: &str, len: usize) -> String {
+    format!("{text}{}", " ".repeat(len.saturating_sub(text.len())))
+}
 
 /// Checks that a run stopped: nothing on standard output, `stderr` on
 /// standard error, and a non-zero exit status.
@@ -186,14 +194,30 @@ fn a_missing_or_wrong_header_stops_the_run() {
     assert_eq!(String::from_utf8(ran.stderr).unwrap(), HEADER);
 }
 
+/// A first line of 1,025 bytes stops the run, with the limit as its
+/// reason, though it starts as the header row does.
+#[test]
+fn a_first_line_longer_than_a_line_may_be_stops_the_run() {
+    let input = format!(
+        "{}\ndeposit, 1, 1, 1.0\n",
+        padded("type, client, tx, amount", 1_025)
+    );
+    let ran = run(engine().arg("-"), input.as_bytes()).unwrap();
+    assert_stopped(
+        &ran,
+        "the first line of the input holds more than 1024 bytes, the most that a line may hold\n",
+    );
+}
+
 /// A header with whitespace or double quotes around its names is the
-/// header row, and so is one with no row after it.
+/// header row, and so is one of 1,024 bytes, and one with no row after it.
 #[test]
 fn a_header_with_whitespace_or_double_quotes_is_accepted() {
     for header in [
-        " type , client , tx , amount ",
-        "\ttype\t,\tclient\t,\ttx\t,\tamount\t",
-        "\"type\", \"client\", \"tx\", \"amount\"",
+        " type , client , tx , amount ".to_owned(),
+        "\ttype\t,\tclient\t,\ttx\t,\tamount\t".to_owned(),
+        "\"type\", \"client\", \"tx\", \"amount\"".to_owned(),
+        padded("type, client, tx, amount", 1_024),
     ] {
         let input = format!("{header}\ndeposit, 1, 1, 1.0\n");
         let ran = run(engine().arg("-"), input.as_bytes()).unwrap();
@@ -255,6 +279,8 @@ fn a_malformed_row_stops_the_run_with_its_first_condition() {
         ("deposit, 1, 3, 1 000", AMOUNT),
         ("deposit, 1, 3, 1.\"0\"", AMOUNT),
         ("deposit, 1, 3, 79228162514264337593543950336", AMOUNT),
+        (&padded("deposit, 1, 3, 1.0", 1_025), TOO_LONG),
+        (&" ".repeat(1_025), TOO_LONG),
     ] {
         let input = format!(
             "type, client, tx, amount\ndeposit, 1, 1, 10.0\n{row}\nwithdrawal, 1, 2, 50.0\n"
@@ -265,25 +291,32 @@ fn a_malformed_row_stops_the_run_with_its_first_condition() {
 }
 
 /// Whitespace and double quotes around fields, three fields, an empty
-/// amount, leading zeros in IDs and each form of amount that the format
-/// allows do not make a row malformed.
+/// amount, leading zeros in IDs, each form of amount that the format allows,
+/// and rows of 1,024 bytes, without their line break, do not make a row
+/// malformed.
 #[test]
 fn well_formed_variations_do_not_stop_the_run() {
-    let input = "type, client, tx, amount\n \
-                 \tdeposit \t, \t1 \t, \t1 \t, \t10.0 \t\n\
-                 withdrawal, 1, 2, 4.0\n\
-                 dispute, 1, 2\n\
-                 resolve, 1, 2,\n\
-                 deposit, 1, 3,\n\
-                 deposit, 2, 4, .5\n\
-                 deposit, 2, 5, 5.\n\
-                 deposit, 2, 6, +1_000.0001\n\
-                 \"deposit\",\"2\",\"7\",\"1.5\"\n\
-                 \"deposit\", 2, \"8\" , \"2.5\"\n\
-                 \"withdrawal\",\"2\",\"9\",\"0.5\"\n\
-                 \"dispute\",\"2\",\"9\",\"\"\n\
-                 \"resolve\", \"2\", \"9\"\n\
-                 deposit, 002, 010, 1.0\n";
+    let input = format!(
+        "type, client, tx, amount\n \
+         \tdeposit \t, \t1 \t, \t1 \t, \t10.0 \t\n\
+         withdrawal, 1, 2, 4.0\n\
+         dispute, 1, 2\n\
+         resolve, 1, 2,\n\
+         deposit, 1, 3,\n\
+         deposit, 2, 4, .5\n\
+         deposit, 2, 5, 5.\n\
+         deposit, 2, 6, +1_000.0001\n\
+         \"deposit\",\"2\",\"7\",\"1.5\"\n\
+         \"deposit\", 2, \"8\" , \"2.5\"\n\
+         \"withdrawal\",\"2\",\"9\",\"0.5\"\n\
+         \"dispute\",\"2\",\"9\",\"\"\n\
+         \"resolve\", \"2\", \"9\"\n\
+         deposit, 002, 010, 1.0\n\
+         {}\n\
+         {}\r\n",
+        padded("deposit, 2, 11, 1.0", 1_024),
+        padded("deposit, 2, 12, 1.0", 1_024),
+    );
     let ran = run(engine().arg("-"), input.as_bytes()).unwrap();
     assert!(ran.status.success(), "{ran:?}");
     assert_eq!(
@@ -294,7 +327,7 @@ fn well_formed_variations_do_not_stop_the_run() {
         accounts(&ran.stdout).unwrap(),
         expected(&[
             (1, "6", "0", "6", false),
-            (2, "1010.0001", "0", "1010.0001", false)
+            (2, "1012.0001", "0", "1012.0001", false)
         ])
         .unwrap()
     );
@@ -313,4 +346,41 @@ fn a_blank_last_line_is_malformed_but_a_final_line_break_is_not() {
         accounts(&ran.stdout).unwrap(),
         expected(&[(1, "10", "0", "10", false)]).unwrap()
     );
+}
+
+/// A run that needs Linux, whose `/proc` shows the engine's memory.
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::thread;
+    use std::time::Duration;
+
+    use super::{TOO_LONG, assert_stopped};
+    use crate::common::{INPUT_HEADER, engine, spawn};
+
+    /// A line of 1 GiB stops the run once the engine has read its byte past
+    /// the limit, and takes little memory: the engine reads no further. The
+    /// writer pauses before that byte, so that the engine's peak resident
+    /// set size is read while it waits for it, before it stops; the writer
+    /// then ends on a broken pipe. The peak is printed: `--nocapture` shows
+    /// it.
+    #[test]
+    fn a_line_of_a_gibibyte_stops_the_run_and_takes_little_memory() {
+        let running = spawn(engine().arg("-"), |pipe| {
+            writeln!(pipe, "{INPUT_HEADER}\ndeposit, 1, 1, 10.0")?;
+            let kibibyte = [b'a'; 1024];
+            pipe.write_all(&kibibyte)?;
+            pipe.flush()?;
+            thread::sleep(Duration::from_millis(100));
+            for _ in 1..1024 * 1024 {
+                pipe.write_all(&kibibyte)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let (ran, peak) = running.watch().unwrap();
+        assert_stopped(&ran, &format!("line 3 is malformed: {TOO_LONG}\n"));
+        let peak = peak.unwrap();
+        println!("a line of 1 GiB: peak resident set {} KiB", peak / 1024);
+        assert!(peak < 128 * 1024 * 1024, "peak resident set {peak} bytes");
+    }
 }

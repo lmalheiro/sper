@@ -1,6 +1,6 @@
 //! System tests of the transaction history: kept for the whole run, within
-//! a bounded memory, in a file that no run leaves behind, and reported when
-//! it cannot be created.
+//! a bounded memory and disk space at the capacity of a run, in a file that
+//! no run leaves behind, and reported when it cannot be created.
 
 mod common;
 
@@ -71,33 +71,17 @@ fn a_missing_temporary_directory_stops_the_run() {
 /// engine's memory and open files.
 #[cfg(target_os = "linux")]
 mod large {
-    use std::fs::{self, File};
-    use std::io::BufWriter;
+    use std::fs;
     use std::path::Path;
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use crate::common::{Running, accounts, engine, generate, spawn};
+    use rust_decimal::Decimal;
 
-    /// The size of the history store's cache, as the engine sets it.
-    const CACHE_BYTES: u64 = 256 * 1024 * 1024;
+    use crate::common::{accounts, engine, engine_after, file_size_limit, generate, spawn, stress};
 
-    /// The memory that the engine may use beyond the cache.
-    const ALLOWANCE_BYTES: u64 = 128 * 1024 * 1024;
-
-    /// The peak resident set size of the process `pid`, in bytes, as
-    /// `/proc` gives it while the process runs.
-    fn peak_resident_bytes(pid: u32) -> Option<u64> {
-        let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-        let line = status.lines().find(|line| line.starts_with("VmHWM:"))?;
-        let kib: u64 = line
-            .trim_start_matches("VmHWM:")
-            .trim()
-            .strip_suffix(" kB")?
-            .parse()
-            .ok()?;
-        kib.checked_mul(1024)
-    }
+    /// A mebibyte, in bytes.
+    const MIB: u64 = 1024 * 1024;
 
     /// The size of the file in `dir` that the process `pid` holds open, and
     /// that `/proc` marks as deleted, if there is one.
@@ -121,66 +105,52 @@ mod large {
         fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none())
     }
 
-    /// The engine's peak memory stays within the store's cache plus an
-    /// allowance, on 5,000,000 and on 25,000,000 deposits. The measurements
-    /// are printed: `--nocapture` shows them.
+    /// At the capacity of a run, with half of its 50,000,000 transactions
+    /// withdrawals under dispute and an account for each of the 65,536
+    /// client IDs, the engine's peak resident set size stays within 512 MiB,
+    /// and its history's file within 1 MiB and 128 bytes for each
+    /// transaction, the size past which the engine cannot write it. The
+    /// peak and the time are printed: `--nocapture` shows them.
     #[test]
-    #[ignore = "cargo test --release -- --ignored"]
-    fn memory_stays_within_the_cache_and_an_allowance() {
+    #[ignore = "cargo test --release -- --ignored --test-threads=1"]
+    fn memory_and_disk_stay_within_their_limits_at_the_capacity() {
         if cfg!(debug_assertions) {
-            panic!("run on the release build: cargo test --release -- --ignored");
+            panic!("run on the release build: cargo test --release -- --ignored --test-threads=1");
         }
-        for rows in [5_000_000, 25_000_000] {
-            let started = Instant::now();
-            let mut running: Running =
-                spawn(engine().arg("-"), move |pipe| generate(rows, pipe)).unwrap();
-            let pid = running.child.id();
-            let mut peak = 0;
-            while running.child.try_wait().unwrap().is_none() {
-                peak = peak_resident_bytes(pid).unwrap_or(peak).max(peak);
-                thread::sleep(Duration::from_millis(10));
-            }
-            let ran = running.wait().unwrap();
-            let elapsed = started.elapsed();
+        let limit = file_size_limit(MIB + 128 * 50_000_000).unwrap();
+        assert_eq!(limit, "ulimit -f 12502048 && trap '' XFSZ");
+        let started = Instant::now();
+        let running = spawn(engine_after(&limit).arg("-"), |pipe| stress(pipe)).unwrap();
+        let (ran, peak) = running.watch().unwrap();
+        let elapsed = started.elapsed();
+        let peak = peak.unwrap();
+        println!(
+            "stress input: peak resident set {} MiB, engine {:.1} s",
+            peak / MIB,
+            elapsed.as_secs_f64()
+        );
 
-            let started = Instant::now();
-            generate(rows, BufWriter::new(File::create("/dev/null").unwrap())).unwrap();
-            let generator = started.elapsed();
-            println!(
-                "{rows} deposits: peak resident set {} MiB, engine {:.1} s, generator alone \
-                 {:.1} s",
-                peak / (1024 * 1024),
-                elapsed.as_secs_f64(),
-                generator.as_secs_f64()
-            );
-
-            assert!(ran.status.success(), "{ran:?}");
-            let accounts = accounts(&ran.stdout).unwrap();
-            assert_eq!(accounts.len(), 1_000);
-            let each = rust_decimal::Decimal::from(rows / 1_000);
-            for (client, balances) in &accounts {
-                assert!((1..=1_000).contains(client), "{client}");
-                assert_eq!(balances.available, each, "{client}");
-                assert!(balances.held.is_zero(), "{client}");
-                assert_eq!(balances.total, each, "{client}");
-                assert!(!balances.locked, "{client}");
-            }
-            assert!(peak > 0, "no peak resident set was read");
-            assert!(
-                peak <= CACHE_BYTES + ALLOWANCE_BYTES,
-                "{rows} deposits: peak resident set {peak} bytes"
-            );
+        assert!(ran.status.success(), "{}: {}", ran.status, ran.stderr);
+        let accounts = accounts(&ran.stdout).unwrap();
+        assert_eq!(accounts.len(), 65_536);
+        for (&client, balances) in &accounts {
+            let groups = Decimal::from(if client <= 30_783 { 382 } else { 381 });
+            assert_eq!(balances.available, groups, "{client}");
+            assert_eq!(balances.held, groups, "{client}");
+            assert_eq!(balances.total, groups + groups, "{client}");
+            assert!(!balances.locked, "{client}");
         }
+        assert!(peak <= 512 * MIB, "peak resident set {peak} bytes");
     }
 
     /// The history is a file without a name in the temporary directory,
     /// which grows while the engine runs, and which nothing leaves behind:
     /// neither a run that finishes nor one that is killed.
     #[test]
-    #[ignore = "cargo test --release -- --ignored"]
+    #[ignore = "cargo test --release -- --ignored --test-threads=1"]
     fn no_history_file_outlives_the_run() {
         if cfg!(debug_assertions) {
-            panic!("run on the release build: cargo test --release -- --ignored");
+            panic!("run on the release build: cargo test --release -- --ignored --test-threads=1");
         }
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().canonicalize().unwrap();
@@ -197,7 +167,7 @@ mod large {
             thread::sleep(Duration::from_millis(50));
         }
         let ran = running.wait().unwrap();
-        assert!(ran.status.success(), "{ran:?}");
+        assert!(ran.status.success(), "{}: {}", ran.status, ran.stderr);
         assert!(
             sizes.windows(2).any(|pair| pair[0] < pair[1]),
             "the file did not grow: {sizes:?}"
@@ -209,7 +179,7 @@ mod large {
         })
         .unwrap();
         let pid = running.child.id();
-        while deleted_file_size(pid, &dir).is_none_or(|size| size <= 64 * 1024 * 1024) {
+        while deleted_file_size(pid, &dir).is_none_or(|size| size <= 64 * MIB) {
             assert!(
                 running.child.try_wait().unwrap().is_none(),
                 "the run ended before its file grew past 64 MiB"
@@ -218,7 +188,7 @@ mod large {
         }
         running.child.kill().unwrap();
         let ran = running.wait().unwrap();
-        assert!(!ran.status.success(), "{ran:?}");
+        assert!(!ran.status.success(), "{}: {}", ran.status, ran.stderr);
         assert!(is_empty(&dir));
     }
 }

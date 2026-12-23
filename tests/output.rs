@@ -33,7 +33,7 @@ fn the_output_has_the_header_row_and_one_record_per_account() {
                  withdrawal, 3, 7, 2.0\n\
                  dispute, 3, 7,\n\
                  chargeback, 3, 7,\n\
-                 deposit, 4, 8, 10000000000000000.0\n";
+                 deposit, 4, 8, 10000000000000.0\n";
     let ran = run(engine().arg("-"), input.as_bytes()).unwrap();
     assert!(ran.status.success(), "{ran:?}");
     let text = String::from_utf8(ran.stdout.clone()).unwrap();
@@ -47,7 +47,7 @@ fn the_output_has_the_header_row_and_one_record_per_account() {
             (1, "0.3001", "0", "0.3001", false),
             (2, "6", "4", "10", false),
             (3, "5", "0", "5", true),
-            (4, "10000000000000000", "0", "10000000000000000", false),
+            (4, "10000000000000", "0", "10000000000000", false),
         ])
         .unwrap()
     );
@@ -68,18 +68,21 @@ mod linux {
     use std::fs::OpenOptions;
 
     use super::{ONE_DEPOSIT, assert_stopped};
-    use crate::common::{accounts, engine, engine_after, expected, generate, run, spawn};
+    use crate::common::{
+        accounts, engine, engine_after, expected, file_size_limit, generate, run, spawn,
+    };
 
-    /// The shell commands that limit the size of the files that the engine
-    /// writes to 64 MiB, in blocks of 512 bytes, and make a write past the
-    /// limit fail instead of ending the process.
-    const LIMIT_64_MIB: &str = "ulimit -f 131072 && trap '' XFSZ";
+    /// 64 MiB, in bytes: the size past which the tests below let the engine
+    /// write no file.
+    const SIXTY_FOUR_MIB: u64 = 64 * 1024 * 1024;
 
     /// The limit leaves room for the transaction history at the start of
     /// a run.
     #[test]
     fn a_file_size_limit_of_64_mib_leaves_room_for_the_history() {
-        let ran = run(engine_after(LIMIT_64_MIB).arg("-"), ONE_DEPOSIT).unwrap();
+        let limit = file_size_limit(SIXTY_FOUR_MIB).unwrap();
+        assert_eq!(limit, "ulimit -f 131072 && trap '' XFSZ");
+        let ran = run(engine_after(&limit).arg("-"), ONE_DEPOSIT).unwrap();
         assert!(ran.status.success(), "{ran:?}");
         assert_eq!(
             accounts(&ran.stdout).unwrap(),
@@ -89,12 +92,13 @@ mod linux {
 
     /// A history that cannot grow past the limit stops the run part-way.
     #[test]
-    #[ignore = "cargo test --release -- --ignored"]
+    #[ignore = "cargo test --release -- --ignored --test-threads=1"]
     fn a_history_that_cannot_grow_stops_the_run_part_way() {
         if cfg!(debug_assertions) {
-            panic!("run on the release build: cargo test --release -- --ignored");
+            panic!("run on the release build: cargo test --release -- --ignored --test-threads=1");
         }
-        let running = spawn(engine_after(LIMIT_64_MIB).arg("-"), |pipe| {
+        let limit = file_size_limit(SIXTY_FOUR_MIB).unwrap();
+        let running = spawn(engine_after(&limit).arg("-"), |pipe| {
             generate(5_000_000, pipe)
         })
         .unwrap();
