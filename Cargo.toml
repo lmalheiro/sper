@@ -4,3 +4,25 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+csv = "1.4"
+redb = "5.0"
+rust_decimal = "1.43"
+serde = { version = "1.0", features = ["derive"] }
+tempfile = "3.27"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+
+# The tests run the engine on inputs of a million rows; optimizing the
+# dependencies, the database above all, keeps them quick in the debug build.
+[profile.dev.package."*"]
+opt-level = 3

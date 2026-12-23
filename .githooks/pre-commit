@@ -1,0 +1,29 @@
+#!/bin/sh
+# Checks the formatting of the code before each commit, with cargo fmt.
+#
+# If some code is not formatted, the hook formats it and stops the commit,
+# so that the corrected files can be reviewed and added before committing
+# again. It checks the files as they are in the working tree, which git
+# runs the hook in, the files left out of the commit included.
+#
+# Enable it once in each clone with:
+#
+#     git config core.hooksPath .githooks
+
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "pre-commit: cargo was not found, so the formatting cannot be checked." >&2
+    exit 1
+fi
+
+if cargo fmt --all -- --check >/dev/null; then
+    exit 0
+fi
+
+if ! cargo fmt --all; then
+    echo "pre-commit: cargo fmt could not format the code; see its errors above." >&2
+    exit 1
+fi
+
+echo "pre-commit: some code was not formatted, and cargo fmt has formatted it." >&2
+echo "pre-commit: review the changes, add them, and commit again." >&2
+exit 1
